@@ -1,0 +1,15 @@
+# Coolify Nixpacks. Build needs TypeScript and the Nest CLI from devDependencies.
+# Start applies migrations, seeds roles, and creates the first admin once.
+
+[variables]
+NIXPACKS_NODE_VERSION = "24"
+NPM_CONFIG_PRODUCTION = "false"
+
+[phases.install]
+cmds = ["npm ci --include=dev"]
+
+[phases.build]
+cmds = ["npx prisma generate", "npm run build"]
+
+[start]
+cmd = "npx prisma migrate deploy && node dist/cli/bootstrap.js && node dist/main.js"

@@ -1,0 +1,38 @@
+import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+  resolve: { tsconfigPaths: true },
+  test: {
+    globals: true,
+    root: './',
+    include: ['**/*.e2e-spec.ts'],
+    fileParallelism: false,
+    maxWorkers: 1,
+    setupFiles: ['./test/setup-e2e.ts'],
+    testTimeout: 30000,
+    hookTimeout: 30000,
+    env: {
+      NODE_ENV: 'test',
+      DATABASE_URL: 'postgresql://booking:booking@localhost:5432/booking',
+      REDIS_URL: 'redis://localhost:6379',
+      CORS_ORIGINS: 'http://localhost:3001',
+      SWAGGER_ENABLED: 'true',
+      AUTH_THROTTLE_LIMIT: '100',
+      JWT_ACCESS_SECRET: 'test-jwt-access-secret-value-32ch',
+      PAYMENTS_MODE: 'mock',
+      RAZORPAY_KEY_ID: 'rzp_test_mock',
+      RAZORPAY_KEY_SECRET: 'mock-razorpay-key-secret-32chars!!',
+      RAZORPAY_WEBHOOK_SECRET: 'mock-razorpay-webhook-secret-32',
+      TICKET_TOKEN_SECRET: 'test-ticket-token-secret-value-32ch',
+      PLATFORM_COMMISSION_BPS: '1000',
+      EVENT_REMINDER_INTERVAL_MS: '60000',
+      DASHBOARD_CACHE_TTL_SECONDS: '30',
+      EVENT_CACHE_TTL_SECONDS: '15',
+      WORKERS_ENABLED: 'false',
+      THROTTLE_LIMIT: '10000',
+      BOOKING_THROTTLE_LIMIT: '10000',
+      PAYMENT_VERIFY_THROTTLE_LIMIT: '10000',
+      CHECKIN_THROTTLE_LIMIT: '10000',
+    },
+  },
+});

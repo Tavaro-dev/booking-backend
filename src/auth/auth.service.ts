@@ -1,0 +1,396 @@
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { PrismaService } from '../prisma/prisma.service.js';
+import {
+  EMAIL_VERIFICATION_TTL_MS,
+  GENERIC_REGISTER_MESSAGE,
+  GENERIC_RESET_MESSAGE,
+  GENERIC_VERIFY_MESSAGE,
+  INVALID_CREDENTIALS_MESSAGE,
+  PASSWORD_RESET_TTL_MS,
+} from './auth.constants.js';
+import { createOpaqueToken, hashToken } from './crypto/token-hash.js';
+import type { ChangePasswordDto } from './dto/change-password.dto.js';
+import type { DeactivateAccountDto } from './dto/deactivate-account.dto.js';
+import type { LoginDto } from './dto/login.dto.js';
+import type { RegisterDto } from './dto/register.dto.js';
+import type { ResetPasswordDto } from './dto/reset-password.dto.js';
+import { MailOutboxService } from './mail-outbox.service.js';
+import { PasswordService } from './password.service.js';
+import {
+  SessionService,
+  type SessionMetadata,
+} from './session.service.js';
+import { TokenService } from './token.service.js';
+import type { AuthUser } from './types/auth-user.js';
+
+export type AuthTokens = {
+  accessToken: string;
+  refreshToken: string;
+  expiresIn: number;
+  tokenType: 'Bearer';
+};
+
+@Injectable()
+export class AuthService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly passwords: PasswordService,
+    private readonly tokens: TokenService,
+    private readonly sessions: SessionService,
+    private readonly mail: MailOutboxService,
+  ) {}
+
+  async register(dto: RegisterDto): Promise<{ message: string }> {
+    const existing = await this.prisma.user.findUnique({
+      where: { email: dto.email },
+    });
+
+    if (existing) {
+      if (existing.status === 'PENDING_VERIFICATION') {
+        await this.issueEmailToken(
+          existing.id,
+          existing.email,
+          'EMAIL_VERIFICATION',
+          'EMAIL_VERIFICATION',
+          EMAIL_VERIFICATION_TTL_MS,
+        );
+      }
+      return { message: GENERIC_REGISTER_MESSAGE };
+    }
+
+    try {
+      const user = await this.prisma.user.create({
+        data: {
+          email: dto.email,
+          passwordHash: await this.passwords.hash(dto.password),
+          firstName: dto.firstName.trim(),
+          lastName: dto.lastName.trim(),
+          status: 'PENDING_VERIFICATION',
+          roles: {
+            create: {
+              role: { connect: { name: 'CUSTOMER' } },
+            },
+          },
+        },
+      });
+
+      await this.issueEmailToken(
+        user.id,
+        user.email,
+        'EMAIL_VERIFICATION',
+        'EMAIL_VERIFICATION',
+        EMAIL_VERIFICATION_TTL_MS,
+      );
+    } catch (error) {
+      if (!this.isUniqueViolation(error)) {
+        throw error;
+      }
+    }
+
+    return { message: GENERIC_REGISTER_MESSAGE };
+  }
+
+  async verifyEmail(token: string): Promise<{ message: string }> {
+    const record = await this.consumeToken(token, 'EMAIL_VERIFICATION');
+    await this.prisma.user.update({
+      where: { id: record.userId },
+      data: {
+        status: 'ACTIVE',
+        emailVerifiedAt: new Date(),
+      },
+    });
+    return { message: 'Email verified' };
+  }
+
+  async resendVerification(email: string): Promise<{ message: string }> {
+    const user = await this.prisma.user.findUnique({ where: { email } });
+    if (user?.status === 'PENDING_VERIFICATION') {
+      await this.issueEmailToken(
+        user.id,
+        user.email,
+        'EMAIL_VERIFICATION',
+        'EMAIL_VERIFICATION',
+        EMAIL_VERIFICATION_TTL_MS,
+      );
+    }
+    return { message: GENERIC_VERIFY_MESSAGE };
+  }
+
+  async login(
+    dto: LoginDto,
+    metadata: SessionMetadata,
+  ): Promise<AuthTokens & { user: ReturnType<AuthService['toPublicUser']> }> {
+    const user = await this.prisma.user.findUnique({
+      where: { email: dto.email },
+      include: { roles: { include: { role: true } } },
+    });
+    const passwordOk = await this.passwords.verify(
+      dto.password,
+      user?.passwordHash,
+    );
+
+    if (!user || !passwordOk || user.status === 'DEACTIVATED') {
+      if (user && !passwordOk && user.status !== 'DEACTIVATED') {
+        const failed = user.failedLogins + 1;
+        await this.prisma.user.update({
+          where: { id: user.id },
+          data: {
+            failedLogins: failed >= 5 ? 0 : failed,
+            lockedUntil:
+              failed >= 5 ? new Date(Date.now() + 15 * 60_000) : user.lockedUntil,
+          },
+        });
+      }
+      throw new UnauthorizedException(INVALID_CREDENTIALS_MESSAGE);
+    }
+
+    if (user.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
+      throw new UnauthorizedException(INVALID_CREDENTIALS_MESSAGE);
+    }
+
+    if (user.status !== 'ACTIVE' || !user.emailVerifiedAt) {
+      throw new ForbiddenException('Email verification required');
+    }
+
+    const session = await this.sessions.create(user.id, metadata);
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: { lastLoginAt: new Date(), failedLogins: 0, lockedUntil: null },
+    });
+
+    return {
+      ...(await this.issueAccess(user.id, session)),
+      user: this.toPublicUser({
+        id: user.id,
+        email: user.email,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        status: user.status,
+        emailVerifiedAt: user.emailVerifiedAt,
+        roles: user.roles.map((row) => row.role.name),
+        organizerIds: [],
+        sessionId: session.sessionId,
+      }),
+    };
+  }
+
+  async refresh(refreshToken: string): Promise<AuthTokens> {
+    const rotated = await this.sessions.rotate(refreshToken);
+    const session = await this.prisma.authSession.findUniqueOrThrow({
+      where: { id: rotated.sessionId },
+    });
+    const user = await this.prisma.user.findUnique({
+      where: { id: session.userId },
+    });
+    if (!user || user.status !== 'ACTIVE') {
+      await this.sessions.revokeSession(session.id);
+      throw new UnauthorizedException('Invalid or expired token');
+    }
+    return this.issueAccess(user.id, rotated);
+  }
+
+  async logout(options: {
+    refreshToken?: string;
+    sessionId?: string;
+  }): Promise<{ message: string }> {
+    if (options.refreshToken) {
+      await this.sessions.revokeByRefreshToken(options.refreshToken);
+    } else if (options.sessionId) {
+      await this.sessions.revokeSession(options.sessionId);
+    }
+    return { message: 'Logged out' };
+  }
+
+  async logoutAll(userId: string): Promise<{ message: string }> {
+    await this.sessions.revokeAllForUser(userId);
+    return { message: 'Logged out of all sessions' };
+  }
+
+  async forgotPassword(email: string): Promise<{ message: string }> {
+    const user = await this.prisma.user.findUnique({ where: { email } });
+    if (user && user.status !== 'DEACTIVATED') {
+      await this.issueEmailToken(
+        user.id,
+        user.email,
+        'PASSWORD_RESET',
+        'PASSWORD_RESET',
+        PASSWORD_RESET_TTL_MS,
+      );
+    }
+    return { message: GENERIC_RESET_MESSAGE };
+  }
+
+  async resetPassword(dto: ResetPasswordDto): Promise<{ message: string }> {
+    const record = await this.consumeToken(dto.token, 'PASSWORD_RESET');
+    const passwordHash = await this.passwords.hash(dto.password);
+    await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id: record.userId },
+        data: { passwordHash },
+      }),
+      this.prisma.authSession.updateMany({
+        where: { userId: record.userId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      }),
+      this.prisma.authToken.updateMany({
+        where: {
+          userId: record.userId,
+          type: 'PASSWORD_RESET',
+          consumedAt: null,
+        },
+        data: { consumedAt: new Date() },
+      }),
+    ]);
+    return { message: 'Password updated' };
+  }
+
+  async changePassword(
+    user: AuthUser,
+    dto: ChangePasswordDto,
+  ): Promise<{ message: string }> {
+    const record = await this.prisma.user.findUniqueOrThrow({
+      where: { id: user.id },
+    });
+    const matches = await this.passwords.verify(
+      dto.currentPassword,
+      record.passwordHash,
+    );
+    if (!matches) {
+      throw new UnauthorizedException('Current password is incorrect');
+    }
+
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: { passwordHash: await this.passwords.hash(dto.newPassword) },
+    });
+    await this.sessions.revokeAllForUser(user.id);
+    return { message: 'Password updated' };
+  }
+
+  async deactivate(
+    user: AuthUser,
+    dto: DeactivateAccountDto,
+  ): Promise<{ message: string }> {
+    const record = await this.prisma.user.findUniqueOrThrow({
+      where: { id: user.id },
+    });
+    const matches = await this.passwords.verify(
+      dto.password,
+      record.passwordHash,
+    );
+    if (!matches) {
+      throw new UnauthorizedException(INVALID_CREDENTIALS_MESSAGE);
+    }
+
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: { status: 'DEACTIVATED' },
+    });
+    await this.sessions.revokeAllForUser(user.id);
+    return { message: 'Account deactivated' };
+  }
+
+  async listSessions(user: AuthUser) {
+    const sessions = await this.sessions.listActive(user.id);
+    return sessions.map((session) => ({
+      ...session,
+      current: session.id === user.sessionId,
+    }));
+  }
+
+  async revokeSession(user: AuthUser, sessionId: string) {
+    await this.sessions.revokeSession(sessionId, user.id);
+    return { message: 'Session revoked' };
+  }
+
+  me(user: AuthUser) {
+    return this.toPublicUser(user);
+  }
+
+  private async issueAccess(
+    userId: string,
+    session: { sessionId: string; refreshToken: string },
+  ): Promise<AuthTokens> {
+    return {
+      accessToken: await this.tokens.signAccessToken(userId, session.sessionId),
+      refreshToken: session.refreshToken,
+      expiresIn: this.tokens.accessTokenTtlSeconds,
+      tokenType: 'Bearer',
+    };
+  }
+
+  private async issueEmailToken(
+    userId: string,
+    email: string,
+    type: 'EMAIL_VERIFICATION' | 'PASSWORD_RESET',
+    mailType: string,
+    ttlMs: number,
+  ): Promise<void> {
+    const token = createOpaqueToken();
+    await this.prisma.authToken.updateMany({
+      where: { userId, type, consumedAt: null },
+      data: { consumedAt: new Date() },
+    });
+    await this.prisma.authToken.create({
+      data: {
+        userId,
+        type,
+        tokenHash: hashToken(token),
+        expiresAt: new Date(Date.now() + ttlMs),
+      },
+    });
+    await this.mail.enqueue(userId, { to: email, type: mailType, token });
+  }
+
+  private async consumeToken(
+    token: string,
+    type: 'EMAIL_VERIFICATION' | 'PASSWORD_RESET',
+  ) {
+    const record = await this.prisma.authToken.findUnique({
+      where: { tokenHash: hashToken(token) },
+    });
+    if (
+      !record ||
+      record.type !== type ||
+      record.consumedAt ||
+      record.expiresAt.getTime() <= Date.now()
+    ) {
+      throw new BadRequestException('Invalid or expired token');
+    }
+
+    const consumed = await this.prisma.authToken.updateMany({
+      where: { id: record.id, consumedAt: null },
+      data: { consumedAt: new Date() },
+    });
+    if (consumed.count !== 1) {
+      throw new BadRequestException('Invalid or expired token');
+    }
+    return record;
+  }
+
+  private toPublicUser(user: AuthUser) {
+    return {
+      id: user.id,
+      email: user.email,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      status: user.status,
+      emailVerifiedAt: user.emailVerifiedAt,
+      roles: user.roles,
+    };
+  }
+
+  private isUniqueViolation(error: unknown): boolean {
+    return (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      (error as { code?: string }).code === 'P2002'
+    );
+  }
+}

@@ -1,0 +1,17 @@
+-- Organizer-dashboard event settings, ticket rules, and checkout extras.
+
+ALTER TABLE "events"
+  ADD COLUMN IF NOT EXISTS "goes_live_at" TIMESTAMPTZ(6),
+  ADD COLUMN IF NOT EXISTS "settings" JSONB NOT NULL DEFAULT '{}';
+
+ALTER TABLE "ticket_types"
+  ADD COLUMN IF NOT EXISTS "rules" JSONB NOT NULL DEFAULT '{}';
+
+ALTER TABLE "bookings"
+  ADD COLUMN IF NOT EXISTS "fee_minor" INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS "extras" JSONB NOT NULL DEFAULT '[]',
+  ADD COLUMN IF NOT EXISTS "promos" JSONB NOT NULL DEFAULT '[]',
+  ADD COLUMN IF NOT EXISTS "answers" JSONB NOT NULL DEFAULT '[]';
+
+ALTER TABLE "booking_items"
+  ADD COLUMN IF NOT EXISTS "discount_minor" INTEGER NOT NULL DEFAULT 0;
