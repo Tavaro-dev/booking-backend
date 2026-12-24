@@ -342,6 +342,28 @@ export class BookingMailService {
     });
   }
 
+  async sendPayLink(input: {
+    to: string;
+    name: string;
+    event: string;
+    url: string;
+    totalMinor: number;
+    payBy: Date;
+  }) {
+    const amount = `₹${(input.totalMinor / 100).toLocaleString('en-IN')}`;
+    const when = input.payBy.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+    await this.mailer.send({
+      to: input.to,
+      subject: `Pay for ${input.event}`,
+      html: html`
+        <p>Hi ${input.name},</p>
+        <p>Please pay ${amount} for ${input.event}.</p>
+        <p><a href="${input.url}">Pay now</a></p>
+        <p>This link is open until ${when}.</p>
+      `,
+    });
+  }
+
   private siteUrl(): string {
     return (
       this.config.get<string>('CUSTOMER_SITE_URL')?.trim() ||

@@ -39,7 +39,7 @@ export class SettlementsService {
         confirmedAt: { gte: periodStart, lte: periodEnd },
         event: { organizerId },
         settlementLines: { none: {} },
-        payments: { some: { status: { in: ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'] } } },
+        payments: { some: { provider: 'RAZORPAY', status: { in: ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'] } } },
       },
       include: {
         payments: { include: { refunds: true } },
@@ -49,6 +49,7 @@ export class SettlementsService {
     const bps = this.config.getOrThrow<number>('PLATFORM_COMMISSION_BPS');
     const lines = bookings.map((booking) => {
       const payment = booking.payments.find((row) =>
+        row.provider === 'RAZORPAY' &&
         ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'].includes(row.status),
       );
       const grossMinor = payment?.amountMinor ?? booking.totalMinor;

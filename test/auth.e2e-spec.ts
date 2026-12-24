@@ -3,9 +3,11 @@ import { WsAdapter } from '@nestjs/platform-ws';
 import { Test, type TestingModule } from '@nestjs/testing';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
+import type { Redis } from 'ioredis';
 import { AppModule } from '../src/app.module.js';
 import { configureApp } from '../src/app.setup.js';
 import { MailOutboxService } from '../src/auth/mail-outbox.service.js';
+import { REDIS } from '../src/infrastructure/redis/redis.constants.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
 
 const PASSWORD = 'DevPassword123!';
@@ -154,14 +156,37 @@ describe('Authentication (e2e)', () => {
     const secondRefresh = rotated.body.data.refreshToken as string;
     expect(secondRefresh).not.toBe(firstRefresh);
 
-    await request(app.getHttpServer())
+    const raced = await request(app.getHttpServer())
       .post('/api/v1/auth/refresh')
       .send({ refreshToken: firstRefresh })
-      .expect(401);
+      .expect(200);
+    expect(raced.body.data.refreshToken).toBe(secondRefresh);
+
+    const continued = await request(app.getHttpServer())
+      .post('/api/v1/auth/refresh')
+      .send({ refreshToken: secondRefresh })
+      .expect(200);
+    const thirdRefresh = continued.body.data.refreshToken as string;
+
+    const user = await prisma.user.findUniqueOrThrow({ where: { email } });
+    await prisma.authSession.updateMany({
+      where: { userId: user.id },
+      data: { lastUsedAt: new Date(Date.now() - 16_000) },
+    });
+    const redis = app.get<Redis>(REDIS);
+    const graceKeys = await redis.keys('auth:refresh-grace:*');
+    if (graceKeys.length > 0) {
+      await redis.del(...graceKeys);
+    }
 
     await request(app.getHttpServer())
       .post('/api/v1/auth/refresh')
       .send({ refreshToken: secondRefresh })
+      .expect(401);
+
+    await request(app.getHttpServer())
+      .post('/api/v1/auth/refresh')
+      .send({ refreshToken: thirdRefresh })
       .expect(401);
   });
 

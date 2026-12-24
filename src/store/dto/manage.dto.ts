@@ -5,6 +5,7 @@ import {
   IsEmail,
   IsIn,
   IsInt,
+  IsObject,
   IsOptional,
   IsString,
   Max,
@@ -111,6 +112,11 @@ export class ManageTicketDto {
   @IsInt()
   @Min(0)
   quantity?: number | null;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsObject()
+  rules?: Record<string, unknown>;
 }
 
 export class StaffCreateDto {

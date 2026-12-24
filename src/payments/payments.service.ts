@@ -259,6 +259,64 @@ export class PaymentsService {
     );
   }
 
+  /** Staff collected the money themselves. Confirms the hold and keeps it out of Razorpay payouts. */
+  async confirmStaffPaid(bookingId: string) {
+    const current = await this.prisma.booking.findFirst({
+      where: { id: bookingId, tokenHash: { not: null } },
+    });
+    if (!current) {
+      throw new NotFoundException('Booking not found');
+    }
+    if (current.status === 'CONFIRMED') {
+      return;
+    }
+    if (
+      current.status !== 'RESERVED' &&
+      current.status !== 'PAYMENT_PENDING' &&
+      current.status !== 'PAYMENT_FAILED'
+    ) {
+      throw new BadRequestException('This booking can no longer be marked as paid');
+    }
+    if (current.expiresAt && current.expiresAt.getTime() <= Date.now()) {
+      throw new ConflictException('The time to pay has run out');
+    }
+    const existing = await this.prisma.payment.findFirst({
+      where: { bookingId: current.id, provider: 'OFFLINE', status: 'CAPTURED' },
+    });
+    if (!existing) {
+      await this.prisma.payment.create({
+        data: {
+          bookingId: current.id,
+          provider: 'OFFLINE',
+          providerOrderId: `offline_${current.id}`,
+          providerPaymentId: `offline_${current.id}`,
+          amountMinor: current.totalMinor,
+          currency: current.currency,
+          status: 'CAPTURED',
+          paidAt: new Date(),
+        },
+      });
+    }
+    const result = await this.bookings.confirmPaid(current.id);
+    if (result === 'unpayable') {
+      throw new ConflictException('Booking cannot be confirmed');
+    }
+  }
+
+  async resendGuestTickets(bookingId: string) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+    });
+    if (!booking || booking.status !== 'CONFIRMED') {
+      throw new BadRequestException('Tickets can be sent after the list is paid');
+    }
+    await this.notifications.enqueueBooking(booking, {
+      type: 'tickets.delivered',
+      dedupeKey: `tickets-delivered:${booking.id}:${Date.now()}`,
+      payload: { bookingId: booking.id },
+    });
+  }
+
   /** Confirms a guest booking that comes to nothing, without opening a payment. */
   async confirmGuestFree(bookingId: string) {
     const current = await this.prisma.booking.findFirst({

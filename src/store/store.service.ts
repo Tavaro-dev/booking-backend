@@ -14,6 +14,7 @@ import { SessionService } from '../auth/session.service.js';
 import type { AuthUser } from '../auth/types/auth-user.js';
 import { slugify } from '../common/slug.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { BookingMailService } from '../mail/booking-mail.service.js';
 import { PaymentsService } from '../payments/payments.service.js';
 import { GateLiveService } from './gate-live.service.js';
 import {
@@ -75,6 +76,7 @@ export class StoreService {
     private readonly sessions: SessionService,
     private readonly config: ConfigService,
     private readonly live: GateLiveService,
+    private readonly mail: BookingMailService,
   ) {}
 
   async listBookable() {
@@ -476,6 +478,13 @@ export class StoreService {
 
   async getGuestOrder(token: string) {
     const booking = await this.requireGuest(token);
+    const holdOpen =
+      HOLD_STATUSES.includes(booking.status as (typeof HOLD_STATUSES)[number]) &&
+      (!booking.expiresAt || booking.expiresAt.getTime() > Date.now());
+    if (holdOpen && booking.totalMinor > 0 && booking.payments.length === 0) {
+      await this.payments.createGuestOrder(booking.id);
+      return this.toGuestOrder(await this.requireGuest(token));
+    }
     return this.toGuestOrder(booking);
   }
 
@@ -1123,6 +1132,7 @@ export class StoreService {
         admits: dto.admits,
         quantity: dto.quantity ?? null,
         sortOrder: event.ticketTypes.length,
+        rules: parseRules(dto.rules) as Prisma.InputJsonValue,
       },
     });
     await this.prisma.ticketInventory.create({
@@ -1142,6 +1152,18 @@ export class StoreService {
     if (!type) {
       throw new NotFoundException('Ticket type not found');
     }
+    const inventory = await this.prisma.ticketInventory.findUnique({
+      where: { ticketTypeId },
+    });
+    const total = dto.quantity ?? 100_000;
+    if (
+      inventory &&
+      total < inventory.reservedQuantity + inventory.soldQuantity
+    ) {
+      throw new ConflictException(
+        'Quantity cannot be below tickets already sold or held.',
+      );
+    }
     await this.prisma.ticketType.update({
       where: { id: ticketTypeId },
       data: {
@@ -1150,8 +1172,15 @@ export class StoreService {
         priceMinor: dto.price,
         admits: dto.admits,
         quantity: dto.quantity ?? null,
+        ...(dto.rules ? { rules: parseRules(dto.rules) as Prisma.InputJsonValue } : {}),
       },
     });
+    if (inventory) {
+      await this.prisma.ticketInventory.update({
+        where: { ticketTypeId },
+        data: { totalQuantity: total },
+      });
+    }
   }
 
   async deleteTicket(user: AuthUser, ticketTypeId: string) {
@@ -1514,7 +1543,7 @@ export class StoreService {
         })),
       }));
     const guests = await this.prisma.listGuest.findMany({
-      where: { list: { eventId: slot.eventId } },
+      where: { list: { eventId: slot.eventId, kind: 'free' } },
       include: {
         list: true,
         entries: { where: { slotId } },
@@ -1581,21 +1610,118 @@ export class StoreService {
           include: { entries: true },
           orderBy: { position: 'asc' },
         },
+        booking: true,
+        ticketType: { select: { name: true } },
+        slot: { select: { startsAt: true } },
+        holds: {
+          include: {
+            booking: true,
+            ticketType: { select: { name: true } },
+          },
+          orderBy: { position: 'asc' },
+        },
       },
       orderBy: { position: 'asc' },
     });
-    return lists.map((list) => ({
-      id: list.id,
-      name: list.name,
-      most: list.most,
-      guests: list.guests.map((guest) => ({
-        id: guest.id,
-        name: guest.name,
-        email: guest.email,
-        plus: guest.plus,
-        arrived: guest.entries.length,
-      })),
-    }));
+    const site = this.customerSite();
+    return lists.map((list) => {
+      const holds = list.kind === 'paid' ? this.paidHolds(list, site) : [];
+      const first = holds[0];
+      const booking = list.booking ?? list.holds[0]?.booking ?? null;
+      const status = list.kind === 'paid' ? (first?.status ?? null) : null;
+      return {
+        id: list.id,
+        name: list.name,
+        most: list.most,
+        kind: list.kind === 'paid' ? 'paid' : 'free',
+        contactName: first?.contactName ?? list.contactName,
+        contactPhone: first?.contactPhone ?? list.contactPhone,
+        contactEmail: first?.contactEmail ?? list.contactEmail,
+        ticketName: first?.ticketName ?? list.ticketType?.name ?? '',
+        quantity: first?.quantity ?? list.quantity,
+        unitPrice: first?.unitPrice ?? list.unitPriceMinor,
+        total: holds.reduce((n, hold) => n + hold.total, 0) || (booking?.totalMinor ?? 0),
+        payHours: first?.payHours ?? list.payHours,
+        payBy: first?.payBy ?? booking?.expiresAt?.toISOString() ?? null,
+        paidAt: first?.paidAt ?? booking?.confirmedAt?.toISOString() ?? null,
+        status,
+        payUrl: first?.payUrl ?? '',
+        startsAt: list.slot?.startsAt.toISOString() ?? null,
+        holds,
+        guests: list.guests.map((guest) => ({
+          id: guest.id,
+          name: guest.name,
+          email: guest.email,
+          plus: guest.plus,
+          arrived: guest.entries.length,
+        })),
+      };
+    });
+  }
+
+  private paidHolds(
+    list: {
+      id: string;
+      bookingId: string | null;
+      contactName: string;
+      contactPhone: string;
+      contactEmail: string;
+      quantity: number | null;
+      unitPriceMinor: number | null;
+      payHours: number | null;
+      payToken: string | null;
+      booking: { status: string; expiresAt: Date | null; confirmedAt: Date | null; totalMinor: number } | null;
+      ticketType: { name: string } | null;
+      holds: {
+        id: string;
+        contactName: string;
+        contactPhone: string;
+        contactEmail: string;
+        quantity: number;
+        unitPriceMinor: number;
+        payHours: number;
+        payToken: string | null;
+        booking: { status: string; expiresAt: Date | null; confirmedAt: Date | null; totalMinor: number } | null;
+        ticketType: { name: string } | null;
+      }[];
+    },
+    site: string,
+  ) {
+    const rows = [
+      ...(list.bookingId
+        ? [{
+            id: list.id,
+            contactName: list.contactName,
+            contactPhone: list.contactPhone,
+            contactEmail: list.contactEmail,
+            quantity: list.quantity,
+            unitPriceMinor: list.unitPriceMinor,
+            payHours: list.payHours,
+            payToken: list.payToken,
+            booking: list.booking,
+            ticketType: list.ticketType,
+          }]
+        : []),
+      ...list.holds,
+    ];
+    return rows.map((hold) => {
+      const status = this.paidListStatus(hold.booking);
+      return {
+        id: hold.id,
+        contactName: hold.contactName,
+        contactPhone: hold.contactPhone,
+        contactEmail: hold.contactEmail,
+        ticketName: hold.ticketType?.name ?? '',
+        quantity: hold.quantity,
+        unitPrice: hold.unitPriceMinor,
+        total: hold.booking?.totalMinor ?? 0,
+        payHours: hold.payHours,
+        payBy: hold.booking?.expiresAt?.toISOString() ?? null,
+        paidAt: hold.booking?.confirmedAt?.toISOString() ?? null,
+        status,
+        payUrl: status === 'unpaid' && hold.payToken ? `${site}/orders/${hold.payToken}` : '',
+      };
+    });
   }
 
   async changeGuestLists(user: AuthUser, eventId: string, input: unknown) {
@@ -1605,6 +1731,12 @@ export class StoreService {
       throw new BadRequestException('This event was cancelled.');
     }
     const change = this.readListChange(input);
+    if (change.do === 'paid') {
+      return this.createPaidList(user, event, change);
+    }
+    if (change.do === 'link' || change.do === 'collect' || change.do === 'tickets' || change.do === 'cancel') {
+      return this.actOnPaidList(user, event, change);
+    }
     try {
       await this.prisma.$transaction(async (tx) => {
         if (change.do === 'save' && !change.id) {
@@ -1614,7 +1746,12 @@ export class StoreService {
             throw new BadRequestException('An event can have 50 guest lists.');
           }
           await tx.guestList.create({
-            data: { eventId: event.id, name: change.name, most: change.most },
+            data: {
+              eventId: event.id,
+              name: change.name,
+              most: change.most,
+              kind: change.kind === 'paid' ? 'paid' : 'free',
+            },
           });
           return;
         }
@@ -1630,6 +1767,24 @@ export class StoreService {
         }
         if (change.do === 'delete') {
           await this.refuseIfArrived(tx, { listId: list.id });
+          const paid = await tx.guestList.findUnique({
+            where: { id: list.id },
+            include: { booking: true, holds: { include: { booking: true } } },
+          });
+          const bookings = [paid?.booking, ...(paid?.holds.map((hold) => hold.booking) ?? [])].filter(
+            (booking): booking is NonNullable<typeof booking> => !!booking,
+          );
+          if (paid?.kind === 'paid' && bookings.some((booking) => booking.status === 'CONFIRMED')) {
+            throw new BadRequestException('This list is paid, so it stays.');
+          }
+          for (const booking of bookings) {
+            if (HOLD_STATUSES.includes(booking.status as (typeof HOLD_STATUSES)[number])) {
+              await tx.booking.update({
+                where: { id: booking.id },
+                data: { status: 'CANCELLED', cancelledAt: new Date() },
+              });
+            }
+          }
           await tx.guestList.delete({ where: { id: list.id } });
           return;
         }
@@ -1653,6 +1808,13 @@ export class StoreService {
           });
         }
         if (change.do === 'add') {
+          const paid = await tx.guestList.findUnique({
+            where: { id: list.id },
+            select: { kind: true },
+          });
+          if (paid?.kind === 'paid') {
+            throw new BadRequestException('Add people to a paid list with the ticket hold form.');
+          }
           const existing = await tx.listGuest.count({ where: { listId: list.id } });
           if (existing + change.guests.length > 2000) {
             throw new BadRequestException(
@@ -1695,6 +1857,253 @@ export class StoreService {
       `list.${change.do}`,
       event.id,
     );
+  }
+
+  private customerSite() {
+    return (
+      this.config.get<string>('CUSTOMER_SITE_URL')?.trim() ||
+      this.config.get<string>('CORS_ORIGINS')?.split(',')[0]?.trim() ||
+      'http://localhost:3001'
+    ).replace(/\/$/, '');
+  }
+
+  private paidListStatus(
+    booking: { status: string; expiresAt: Date | null } | null,
+  ): 'unpaid' | 'paid' | 'late' | 'cancelled' {
+    if (!booking || booking.status === 'CANCELLED') return 'cancelled';
+    if (booking.status === 'CONFIRMED') return 'paid';
+    if (booking.status === 'EXPIRED') return 'late';
+    if (
+      HOLD_STATUSES.includes(booking.status as (typeof HOLD_STATUSES)[number]) &&
+      booking.expiresAt &&
+      booking.expiresAt.getTime() <= Date.now()
+    ) {
+      return 'late';
+    }
+    return 'unpaid';
+  }
+
+  private async createPaidList(
+    user: AuthUser,
+    event: Awaited<ReturnType<StoreService['requireManagedEvent']>>,
+    change: {
+      id: string;
+      contactName: string;
+      contactPhone: string;
+      contactEmail: string;
+      slotId: string;
+      ticketTypeId: string;
+      quantity: number;
+      unitPriceMinor: number;
+      payHours: number;
+      collect: boolean;
+    },
+  ) {
+    const slot = event.slots.find((row) => row.id === change.slotId);
+    const type = event.ticketTypes.find((row) => row.id === change.ticketTypeId);
+    if (!slot || !type) {
+      throw new BadRequestException('Choose a date and a ticket.');
+    }
+    if (slot.startsAt.getTime() <= Date.now()) {
+      throw new BadRequestException('Choose a date still to come.');
+    }
+    this.assertPrice(change.unitPriceMinor);
+    const settings = parseSettings(event.settings);
+    const rules = parseRules(type.rules);
+    const sums = priceCart(
+      [{
+        id: type.id,
+        price: change.unitPriceMinor,
+        count: change.quantity,
+        amount: change.unitPriceMinor,
+        admits: type.admits,
+        rules,
+      }],
+      [],
+      { ...settings, promos: [] },
+      '',
+      indiaNow(),
+    );
+    if (sums.total > 0 && sums.total < 100) {
+      throw new BadRequestException('The smallest payment is ₹1, or free.');
+    }
+    const token = randomBytes(32).toString('base64url');
+    const holdUntil = new Date(Date.now() + change.payHours * 3_600_000);
+    const expiresAt = holdUntil.getTime() < slot.startsAt.getTime() ? holdUntil : slot.startsAt;
+    if (expiresAt.getTime() <= Date.now()) {
+      throw new BadRequestException('Choose a time to pay that is still to come.');
+    }
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM events WHERE id = ${event.id}::uuid FOR UPDATE`;
+      const locked = await tx.$queryRaw<{ id: string; kind: string }[]>`
+        SELECT id, kind FROM guest_lists
+        WHERE id = ${change.id}::uuid AND event_id = ${event.id}::uuid
+        FOR UPDATE`;
+      if (!locked[0] || locked[0].kind !== 'paid') {
+        throw new NotFoundException(
+          'That no longer exists, or has changed. Please refresh the page.',
+        );
+      }
+      const n = await tx.guestListHold.count({ where: { listId: change.id } });
+      if (n >= 2000) {
+        throw new BadRequestException('A list can have 2,000 people. Start another one.');
+      }
+      await tx.$queryRaw`SELECT id FROM event_slots WHERE id = ${slot.id}::uuid FOR UPDATE`;
+      if (
+        !(await this.fits(
+          tx,
+          slot.id,
+          slot.capacity,
+          [{ type, count: change.quantity }],
+          [],
+          event.ticketTypes,
+          settings,
+        ))
+      ) {
+        throw new ConflictException('There are not enough tickets left for that.');
+      }
+      const booking = await tx.booking.create({
+        data: {
+          eventId: event.id,
+          slotId: slot.id,
+          status: 'RESERVED',
+          currency: 'INR',
+          subtotalMinor: sums.total - sums.fee,
+          discountMinor: sums.discount,
+          feeMinor: sums.fee,
+          totalMinor: sums.total,
+          extras: [],
+          promos: [],
+          answers: [],
+          idempotencyKey: `list:${hashToken(token)}`,
+          code: bookingCode(),
+          tokenHash: hashToken(token),
+          buyerName: change.contactName,
+          buyerEmail: change.contactEmail,
+          buyerPhone: change.contactPhone,
+          expiresAt,
+          items: {
+            create: [{
+              ticketTypeId: type.id,
+              quantity: change.quantity,
+              admits: type.admits,
+              name: type.name,
+              unitPriceMinor: change.unitPriceMinor,
+              discountMinor: 0,
+              totalMinor: change.unitPriceMinor * change.quantity,
+            }],
+          },
+        },
+      });
+      const hold = await tx.guestListHold.create({
+        data: {
+          listId: change.id,
+          bookingId: booking.id,
+          contactName: change.contactName,
+          contactPhone: change.contactPhone,
+          contactEmail: change.contactEmail,
+          slotId: slot.id,
+          ticketTypeId: type.id,
+          quantity: change.quantity,
+          unitPriceMinor: change.unitPriceMinor,
+          payHours: change.payHours,
+          payToken: token,
+        },
+      });
+      return { booking, hold };
+    });
+
+    if (created.booking.totalMinor === 0) {
+      await this.payments.confirmGuestFree(created.booking.id);
+    } else if (change.collect) {
+      await this.payments.confirmStaffPaid(created.booking.id);
+    } else {
+      await this.payments.createGuestOrder(created.booking.id);
+    }
+
+    const payUrl = `${this.customerSite()}/orders/${token}`;
+    if (!change.collect && created.booking.totalMinor > 0) {
+      await this.mail.sendPayLink({
+        to: change.contactEmail,
+        name: change.contactName,
+        event: event.title,
+        url: payUrl,
+        totalMinor: created.booking.totalMinor,
+        payBy: expiresAt,
+      }).catch(() => undefined);
+    }
+    await this.audit(user.id, 'list.paid', event.id);
+    return { id: created.hold.id, payUrl: created.booking.totalMinor > 0 && !change.collect ? payUrl : '' };
+  }
+
+  private async actOnPaidList(
+    user: AuthUser,
+    event: Awaited<ReturnType<StoreService['requireManagedEvent']>>,
+    change: { do: 'link' | 'collect' | 'tickets' | 'cancel'; id: string },
+  ) {
+    const hold = await this.prisma.guestListHold.findFirst({
+      where: { id: change.id, list: { eventId: event.id, kind: 'paid' } },
+      include: { booking: true },
+    });
+    const list = hold
+      ? null
+      : await this.prisma.guestList.findFirst({
+          where: { id: change.id, eventId: event.id, kind: 'paid' },
+          include: { booking: true },
+        });
+    const booking = hold?.booking ?? list?.booking ?? null;
+    const payToken = hold?.payToken ?? list?.payToken ?? null;
+    const contactEmail = hold?.contactEmail ?? list?.contactEmail ?? '';
+    const contactName = hold?.contactName ?? list?.contactName ?? '';
+    if (!booking) {
+      throw new NotFoundException('That no longer exists, or has changed. Please refresh the page.');
+    }
+    const status = this.paidListStatus(booking);
+    if (change.do === 'link') {
+      if (status !== 'unpaid' || !payToken) {
+        throw new BadRequestException('This list is not waiting for a payment.');
+      }
+      const payUrl = `${this.customerSite()}/orders/${payToken}`;
+      await this.mail.sendPayLink({
+        to: contactEmail,
+        name: contactName,
+        event: event.title,
+        url: payUrl,
+        totalMinor: booking.totalMinor,
+        payBy: booking.expiresAt ?? new Date(),
+      });
+      await this.audit(user.id, 'list.link', event.id);
+      return { payUrl };
+    }
+    if (change.do === 'collect') {
+      if (status === 'paid') return { payUrl: '' };
+      if (status !== 'unpaid') {
+        throw new BadRequestException('This list can no longer be marked as paid.');
+      }
+      await this.payments.confirmStaffPaid(booking.id);
+      await this.audit(user.id, 'list.collect', event.id);
+      return { payUrl: '' };
+    }
+    if (change.do === 'tickets') {
+      if (status !== 'paid') {
+        throw new BadRequestException('Tickets can be sent after the list is paid.');
+      }
+      await this.payments.resendGuestTickets(booking.id);
+      await this.audit(user.id, 'list.tickets', event.id);
+      return { payUrl: '' };
+    }
+    if (status === 'paid') {
+      throw new BadRequestException('This list is paid, so it stays.');
+    }
+    if (status !== 'cancelled') {
+      await this.prisma.booking.update({
+        where: { id: booking.id },
+        data: { status: 'CANCELLED', cancelledAt: new Date() },
+      });
+    }
+    await this.audit(user.id, 'list.cancel', event.id);
+    return { payUrl: '' };
   }
 
   me(user: AuthUser) {
@@ -1832,7 +2241,7 @@ export class StoreService {
     const counts = new Map<string, number>();
     if (!eventIds.length) return counts;
     const lists = await this.prisma.guestList.findMany({
-      where: { eventId: { in: [...new Set(eventIds)] } },
+      where: { eventId: { in: [...new Set(eventIds)] }, kind: 'free' },
       include: { guests: { select: { plus: true } } },
     });
     for (const list of lists) {
@@ -2141,6 +2550,9 @@ export class StoreService {
   private readListChange(input: unknown) {
     const row = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
     const action = row.do;
+    if (action === 'paid') {
+      return this.readPaidList(row);
+    }
     if (action === 'save') {
       const name = String(row.name ?? '').trim();
       const most =
@@ -2159,7 +2571,8 @@ export class StoreService {
           'That no longer exists, or has changed. Please refresh the page.',
         );
       }
-      return { do: 'save' as const, id, name, most };
+      const kind = row.kind === 'paid' ? 'paid' as const : 'free' as const;
+      return { do: 'save' as const, id, name, most, kind };
     }
     const id = typeof row.id === 'string' ? row.id : '';
     if (!this.isUuid(id)) {
@@ -2190,7 +2603,63 @@ export class StoreService {
         guests: guests.map((item) => this.readListed(item)),
       };
     }
+    if (action === 'link') return { do: 'link' as const, id };
+    if (action === 'collect') return { do: 'collect' as const, id };
+    if (action === 'tickets') return { do: 'tickets' as const, id };
+    if (action === 'cancel') return { do: 'cancel' as const, id };
     throw new BadRequestException('Please check the form.');
+  }
+
+  private readPaidList(row: Record<string, unknown>) {
+    const id = typeof row.id === 'string' ? row.id : '';
+    if (!this.isUuid(id)) {
+      throw new NotFoundException(
+        'That no longer exists, or has changed. Please refresh the page.',
+      );
+    }
+    const contactName = String(row.contactName ?? '').trim();
+    const contactPhone = String(row.contactPhone ?? '').trim();
+    const contactEmail = String(row.contactEmail ?? '').trim().toLowerCase();
+    const slotId = typeof row.slotId === 'string' ? row.slotId : '';
+    const ticketTypeId = typeof row.ticketTypeId === 'string' ? row.ticketTypeId : '';
+    const quantity = Number(row.quantity);
+    const unitPriceMinor = Number(row.unitPriceMinor);
+    const payHours = Number(row.payHours);
+    if (!contactName || contactName.length > 100) {
+      throw new BadRequestException('Enter the ticket hold name.');
+    }
+    const phoneDigits = contactPhone.replace(/\D/g, '').length;
+    if (!/^\+?[\d\s().-]+$/.test(contactPhone) || phoneDigits < 7 || phoneDigits > 15) {
+      throw new BadRequestException('Enter a full phone number.');
+    }
+    if (!contactEmail || contactEmail.length > 100 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactEmail)) {
+      throw new BadRequestException('Enter a full email address, like name@example.com.');
+    }
+    if (!this.isUuid(slotId) || !this.isUuid(ticketTypeId)) {
+      throw new BadRequestException('Choose a date and a ticket.');
+    }
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 1000) {
+      throw new BadRequestException('Enter how many tickets, 1 or more.');
+    }
+    if (!Number.isInteger(unitPriceMinor) || unitPriceMinor < 0) {
+      throw new BadRequestException('Enter the agreed price in rupees.');
+    }
+    if (!Number.isInteger(payHours) || payHours < 1 || payHours > 168) {
+      throw new BadRequestException('Pay within must be from 1 to 168 hours.');
+    }
+    return {
+      do: 'paid' as const,
+      id,
+      contactName,
+      contactPhone,
+      contactEmail,
+      slotId,
+      ticketTypeId,
+      quantity,
+      unitPriceMinor,
+      payHours,
+      collect: row.collect === true,
+    };
   }
 
   private readListed(input: unknown) {

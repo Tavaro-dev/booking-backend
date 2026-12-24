@@ -1,6 +1,8 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { Inject, Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
+import type { Redis } from 'ioredis';
+import { REDIS } from '../infrastructure/redis/redis.constants.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { createOpaqueToken, hashToken } from './crypto/token-hash.js';
 
@@ -15,6 +17,10 @@ export type IssuedRefresh = {
   expiresAt: Date;
 };
 
+/** Concurrent requests can present the same refresh token. Treat that as a race for this long. */
+const REFRESH_GRACE_MS = 15_000;
+const REFRESH_GRACE_TTL_SECONDS = 20;
+
 @Injectable()
 export class SessionService {
   private readonly refreshTtlSeconds: number;
@@ -22,6 +28,7 @@ export class SessionService {
   constructor(
     private readonly prisma: PrismaService,
     config: ConfigService,
+    @Inject(REDIS) private readonly redis: Redis,
   ) {
     this.refreshTtlSeconds = config.getOrThrow<number>(
       'JWT_REFRESH_TTL_SECONDS',
@@ -74,44 +81,32 @@ export class SessionService {
       if (session.revokedAt || session.expiresAt <= now) {
         throw new UnauthorizedException('Invalid or expired token');
       }
-      return {
+      const issued = {
         sessionId: session.id,
         refreshToken: nextToken,
         expiresAt: session.expiresAt,
       };
+      await this.rememberGrace(currentHash, issued);
+      return issued;
     }
 
     const reused = await this.prisma.authSession.findFirst({
       where: { previousRefreshTokenHash: currentHash },
     });
     // Two requests can arrive together with the same refresh token, for example a page and its data.
-    // A reuse within a few seconds is that race, not a stolen token.
+    // Return the token that already won, so the browser is not left holding a replaced cookie.
     if (
       reused &&
       !reused.revokedAt &&
       reused.expiresAt > now &&
       reused.lastUsedAt &&
-      now.getTime() - reused.lastUsedAt.getTime() <= 15_000
+      now.getTime() - reused.lastUsedAt.getTime() <= REFRESH_GRACE_MS
     ) {
-      const raced = await this.prisma.authSession.updateMany({
-        where: {
-          id: reused.id,
-          refreshTokenHash: reused.refreshTokenHash,
-          revokedAt: null,
-        },
-        data: {
-          previousRefreshTokenHash: reused.refreshTokenHash,
-          refreshTokenHash: nextHash,
-          lastUsedAt: now,
-        },
-      });
-      if (raced.count === 1) {
-        return {
-          sessionId: reused.id,
-          refreshToken: nextToken,
-          expiresAt: reused.expiresAt,
-        };
+      const raced = await this.recallGrace(currentHash, reused.id, now);
+      if (raced) {
+        return raced;
       }
+      throw new UnauthorizedException('Invalid or expired token');
     }
     if (reused) {
       await this.revokeFamily(reused.familyId);
@@ -190,5 +185,74 @@ export class SessionService {
         expiresAt: true,
       },
     });
+  }
+
+  private graceKey(previousHash: string) {
+    return `auth:refresh-grace:${previousHash}`;
+  }
+
+  private async rememberGrace(
+    previousHash: string,
+    issued: IssuedRefresh,
+  ): Promise<void> {
+    try {
+      await this.redis.set(
+        this.graceKey(previousHash),
+        JSON.stringify({
+          sessionId: issued.sessionId,
+          refreshToken: issued.refreshToken,
+          expiresAt: issued.expiresAt.toISOString(),
+        }),
+        'EX',
+        REFRESH_GRACE_TTL_SECONDS,
+      );
+    } catch {
+      // A missed cache still leaves the winning session intact.
+    }
+  }
+
+  private async recallGrace(
+    previousHash: string,
+    sessionId: string,
+    now: Date,
+  ): Promise<IssuedRefresh | undefined> {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      try {
+        const raw = await this.redis.get(this.graceKey(previousHash));
+        if (raw) {
+          const cached = JSON.parse(raw) as {
+            sessionId?: string;
+            refreshToken?: string;
+            expiresAt?: string;
+          };
+          if (
+            cached.sessionId === sessionId &&
+            cached.refreshToken &&
+            cached.expiresAt
+          ) {
+            const session = await this.prisma.authSession.findUnique({
+              where: { id: sessionId },
+            });
+            if (
+              session &&
+              !session.revokedAt &&
+              session.expiresAt > now &&
+              session.refreshTokenHash === hashToken(cached.refreshToken)
+            ) {
+              return {
+                sessionId,
+                refreshToken: cached.refreshToken,
+                expiresAt: session.expiresAt,
+              };
+            }
+          }
+          return undefined;
+        }
+      } catch {
+        return undefined;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return undefined;
   }
 }
