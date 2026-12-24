@@ -84,6 +84,35 @@ export class SessionService {
     const reused = await this.prisma.authSession.findFirst({
       where: { previousRefreshTokenHash: currentHash },
     });
+    // Two requests can arrive together with the same refresh token, for example a page and its data.
+    // A reuse within a few seconds is that race, not a stolen token.
+    if (
+      reused &&
+      !reused.revokedAt &&
+      reused.expiresAt > now &&
+      reused.lastUsedAt &&
+      now.getTime() - reused.lastUsedAt.getTime() <= 15_000
+    ) {
+      const raced = await this.prisma.authSession.updateMany({
+        where: {
+          id: reused.id,
+          refreshTokenHash: reused.refreshTokenHash,
+          revokedAt: null,
+        },
+        data: {
+          previousRefreshTokenHash: reused.refreshTokenHash,
+          refreshTokenHash: nextHash,
+          lastUsedAt: now,
+        },
+      });
+      if (raced.count === 1) {
+        return {
+          sessionId: reused.id,
+          refreshToken: nextToken,
+          expiresAt: reused.expiresAt,
+        };
+      }
+    }
     if (reused) {
       await this.revokeFamily(reused.familyId);
     }
