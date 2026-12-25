@@ -8,6 +8,7 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
+import { guestMiddleware } from './common/http/guest.middleware.js';
 import { requestIdMiddleware } from './common/http/request-id.middleware.js';
 
 export function configureApp(app: INestApplication): void {
@@ -24,6 +25,7 @@ export function configureApp(app: INestApplication): void {
   expressApp.use(requestIdMiddleware);
   expressApp.use(cookieParser());
   expressApp.set('trust proxy', 1);
+  expressApp.use(guestMiddleware(config.get<string>('BFF_INTERNAL_KEY')));
 
   app.setGlobalPrefix('api', { exclude: ['health', 'ready', 'metrics'] });
   app.enableVersioning({

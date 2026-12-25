@@ -2,6 +2,8 @@ import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import type { Request } from 'express';
+import { limitBy } from '../common/http/guest.middleware.js';
 import type { Redis } from 'ioredis';
 import { RedisModule } from '../infrastructure/redis/redis.module.js';
 import { REDIS } from '../infrastructure/redis/redis.constants.js';
@@ -27,6 +29,7 @@ import { BffGuard } from '../store/bff.guard.js';
       imports: [RedisModule],
       inject: [REDIS, ConfigService],
       useFactory: (redis: Redis, config: ConfigService) => ({
+        getTracker: (req) => limitBy(req as Request),
         throttlers: [
           {
             name: 'default',
