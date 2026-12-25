@@ -50,6 +50,10 @@ type RazorpayRefundEntity = {
   status?: string;
 };
 
+/** Marks the refunds sent by themselves, which are also the ones tried again. */
+const AUTOMATIC_REFUND = 'Payment captured after the booking hold ended';
+const REFUND_RETRY_AFTER_MS = 5 * 60_000;
+
 @Injectable()
 export class PaymentsService {
   private readonly logger = new Logger(PaymentsService.name);
@@ -260,7 +264,7 @@ export class PaymentsService {
   }
 
   /** Staff collected the money themselves. Confirms the hold and keeps it out of Razorpay payouts. */
-  async confirmStaffPaid(bookingId: string) {
+  async confirmStaffPaid(bookingId: string, paidBy: string | null = null) {
     const current = await this.prisma.booking.findFirst({
       where: { id: bookingId, tokenHash: { not: null } },
     });
@@ -290,6 +294,7 @@ export class PaymentsService {
           provider: 'OFFLINE',
           providerOrderId: `offline_${current.id}`,
           providerPaymentId: `offline_${current.id}`,
+          paidBy,
           amountMinor: current.totalMinor,
           currency: current.currency,
           status: 'CAPTURED',
@@ -308,7 +313,7 @@ export class PaymentsService {
       where: { id: bookingId },
     });
     if (!booking || booking.status !== 'CONFIRMED') {
-      throw new BadRequestException('Tickets can be sent after the list is paid');
+      throw new BadRequestException('Tickets can be sent once the booking is paid.');
     }
     await this.notifications.enqueueBooking(booking, {
       type: 'tickets.delivered',
@@ -431,16 +436,16 @@ export class PaymentsService {
   }
 
   async refundBooking(user: AuthUser, bookingId: string, dto: CreateRefundDto) {
+    const admin = user.roles.includes('ADMIN') || user.roles.includes('SUPER_ADMIN');
     const isStaff =
-      user.roles.includes('ADMIN') ||
-      user.roles.includes('SUPER_ADMIN') ||
+      admin ||
       user.roles.includes('ORGANIZER') ||
       user.roles.includes('ORGANIZER_STAFF');
     if (!isStaff) {
       throw new BadRequestException('Refunds are handled by the organizer');
     }
-    const booking = await this.prisma.booking.findUnique({
-      where: { id: bookingId },
+    const booking = await this.prisma.booking.findFirst({
+      where: { id: bookingId, ...(admin ? {} : { event: { organizerId: { in: user.organizerIds } } }) },
     });
     if (!booking) {
       throw new NotFoundException('Booking not found');
@@ -484,6 +489,9 @@ export class PaymentsService {
     });
     if (!payment) {
       throw new NotFoundException('Captured payment not found');
+    }
+    if (payment.provider === 'OFFLINE') {
+      throw new BadRequestException('This was paid to you directly. Return the money yourself, then mark the booking as refunded.');
     }
     if (booking.status === 'REFUNDED' || payment.status === 'REFUNDED') {
       const existing = payment.refunds[0];
@@ -598,10 +606,16 @@ export class PaymentsService {
         },
       });
     } catch (error) {
-      if (this.isUniqueViolation(error)) {
+      if (!this.isUniqueViolation(error)) {
+        throw error;
+      }
+      // Razorpay sends a message again when we failed on it, so only a finished one is skipped.
+      const seen = await this.prisma.paymentWebhookEvent.findUnique({
+        where: { providerEventId },
+      });
+      if (seen?.processedAt) {
         return { received: true, duplicate: true };
       }
-      throw error;
     }
 
     if (eventType === 'payment.captured' || eventType === 'payment.authorized') {
@@ -766,6 +780,10 @@ export class PaymentsService {
       await this.refundUnpayableCapture(bookingId, paymentId);
       return;
     }
+    if (result === 'already_confirmed' && (await this.paidToTeam(bookingId))) {
+      await this.refundUnpayableCapture(bookingId, paymentId);
+      return;
+    }
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
     });
@@ -776,6 +794,11 @@ export class PaymentsService {
         payload: { bookingId, paymentId },
       });
     }
+  }
+
+  /** Whether the team already collected the money, so an online payment for the same booking is one too many. */
+  private async paidToTeam(bookingId: string) {
+    return (await this.prisma.payment.count({ where: { bookingId, provider: 'OFFLINE', status: 'CAPTURED' } })) > 0;
   }
 
   private async refundUnpayableCapture(bookingId: string, paymentId: string) {
@@ -806,7 +829,7 @@ export class PaymentsService {
         amountMinor: payment.amountMinor,
         currency: payment.currency,
         status: 'PENDING',
-        reason: 'Payment captured after the booking hold ended',
+        reason: AUTOMATIC_REFUND,
       },
     });
     const providerRefund = await this.gateway.refundPayment({
@@ -824,6 +847,60 @@ export class PaymentsService {
     });
     if (providerRefund.status === 'processed') {
       await this.finalizeRefund(refund.id);
+    }
+  }
+
+  /** Automatic refunds that didn't finish. Razorpay is asked first, so one that went through is never sent again. */
+  async retryRefunds(): Promise<void> {
+    const before = { lte: new Date(Date.now() - REFUND_RETRY_AFTER_MS) };
+    const waiting = await this.prisma.refund.findMany({
+      where: {
+        reason: AUTOMATIC_REFUND,
+        status: { in: ['PENDING', 'PROCESSING'] },
+        updatedAt: before,
+        payment: { status: 'CAPTURED', providerPaymentId: { not: null } },
+      },
+      include: { payment: { select: { providerPaymentId: true } } },
+      orderBy: { updatedAt: 'asc' },
+      take: 20,
+    });
+
+    for (const refund of waiting) {
+      // Moves it to the back of the queue, and keeps a second server from taking it too.
+      const taken = await this.prisma.refund.updateMany({
+        where: { id: refund.id, updatedAt: before },
+        data: { updatedAt: new Date() },
+      });
+      if (taken.count === 0) {
+        continue;
+      }
+      try {
+        const paymentId = refund.payment.providerPaymentId!;
+        const sent =
+          (await this.gateway.findRefund(paymentId)) ??
+          (await this.gateway.refundPayment({
+            paymentId,
+            amountMinor: refund.amountMinor,
+          }));
+        const processed = sent.status === 'processed';
+        await this.prisma.refund.update({
+          where: { id: refund.id },
+          data: {
+            providerRefundId: sent.id,
+            status: processed ? 'PROCESSED' : 'PROCESSING',
+            processedAt: processed ? new Date() : undefined,
+          },
+        });
+        if (processed) {
+          await this.finalizeRefund(refund.id);
+        }
+      } catch (error) {
+        this.logger.error({
+          alert: 'refund_retry_failed',
+          refundId: refund.id,
+          reason: error instanceof Error ? error.message : 'Refund failed',
+        });
+      }
     }
   }
 
@@ -886,7 +963,7 @@ export class PaymentsService {
       return;
     }
 
-    if (fullyRefunded && payment.booking.status === 'CONFIRMED') {
+    if (fullyRefunded && payment.booking.status === 'CONFIRMED' && !(await this.paidToTeam(payment.bookingId))) {
       await this.bookings.refundConfirmed(payment.bookingId);
     }
     await this.prisma.payment.update({
@@ -913,6 +990,9 @@ export class PaymentsService {
         },
       },
     });
+    if (payment.booking.status === 'REFUNDED') {
+      return; // the team marked it as refunded, which already told the customer
+    }
     await this.notifications.enqueueBooking(payment.booking, {
       type: 'refund.updated',
       dedupeKey: `refund-updated:${refund.id}`,

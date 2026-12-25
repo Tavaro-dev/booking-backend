@@ -2,6 +2,8 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { html, Mailer, type SafeHtml } from '@nestjs/mail';
 import QRCode from 'qrcode';
+import { button, facts, layout, LOGO_CID, para, ticket, type Face } from './layout.js';
+import { LOGO } from './logo.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { decryptTicketToken } from '../tickets/ticket-token.crypto.js';
 
@@ -98,15 +100,22 @@ export class BookingMailService {
       return;
     }
 
-    await this.mailer.send({
-      to,
-      subject: this.noticeSubject(notification.type, booking),
-      html: html`
-        <p>Hi ${name},</p>
-        <p>${this.noticeBody(notification.type, booking, payload)}</p>
-      `,
-      idempotencyKey: notification.id,
-    });
+    if (notification.type === 'event.reminder' && booking?.status !== 'CONFIRMED') {
+      return; // cancelled while the reminder was waiting to go
+    }
+
+    if (!booking) {
+      throw new Error(`${notification.type} mail is missing its booking`);
+    }
+    if (notification.type === 'booking.cancelled') {
+      await this.sendCancelled(notification.id, to, name, booking, payload.wholeEvent === true);
+    } else if (notification.type === 'refund.updated') {
+      await this.sendRefund(notification.id, to, name, booking, payload);
+    } else if (notification.type === 'event.reminder') {
+      await this.sendReminder(notification.id, to, name, booking);
+    } else {
+      this.logger.warn({ notificationId: notification.id, type: notification.type, reason: 'unknown_type' });
+    }
   }
 
   async sendAuth(input: {
@@ -114,16 +123,38 @@ export class BookingMailService {
     type: string;
     token: string;
   }): Promise<void> {
-    const copy = authCopy(input.type, input.token);
+    const { subject, text, code } = authCopy(input.type);
+    await this.send({
+      to: input.to,
+      subject,
+      face: { title: subject, preview: text },
+      body: html`${para(text)}${facts([[code, input.token]])}`,
+    });
+  }
+
+  /** Wraps the message in the Tavaro ticket and sends it. */
+  private async send(input: {
+    to: string;
+    subject: string;
+    face: Face;
+    body: SafeHtml;
+    key?: string;
+    attachments?: Picture[];
+  }): Promise<void> {
     await this.mailer.send({
       to: input.to,
-      subject: copy.subject,
-      html: copy.html,
+      subject: input.subject,
+      html: layout(input.face, input.body),
+      attachments: [
+        { cid: LOGO_CID, filename: 'tavaro.png', content: LOGO, contentType: 'image/png' },
+        ...(input.attachments ?? []),
+      ],
+      ...(input.key ? { idempotencyKey: input.key } : {}),
     });
   }
 
   private async sendPaymentSuccess(
-    notificationId: string,
+    key: string,
     to: string,
     name: string,
     booking: BookingMail | null,
@@ -132,26 +163,22 @@ export class BookingMailService {
     if (!booking) {
       throw new Error('Payment success mail is missing its booking');
     }
-    const payment = this.paymentFor(booking, payload);
-    const amount = formatMoney(
-      payment?.amountMinor ?? booking.totalMinor,
-      payment?.currency ?? booking.currency,
-    );
-    await this.mailer.send({
+    const amount = this.amountOf(booking, payload);
+    await this.send({
+      key,
       to,
       subject: `Payment received for ${booking.event.title}`,
-      html: html`
-        <p>Hi ${name},</p>
-        <p>Your payment of <strong>${amount}</strong> for ${booking.event.title} succeeded.</p>
-        ${this.eventBlock(booking)}
-        <p>Your tickets, with QR codes, arrive in a separate email.</p>
+      face: { title: 'Payment received', preview: `We have your ${amount} for ${booking.event.title}.`, event: eventOf(booking) },
+      body: html`
+        ${para(`Hi ${name}, thank you. Your payment went through.`)}
+        ${facts([['Paid', amount], ...bookingFacts(booking)])}
+        ${para('Your tickets, with their QR codes, come in a separate email.')}
       `,
-      idempotencyKey: notificationId,
     });
   }
 
   private async sendPaymentFailure(
-    notificationId: string,
+    key: string,
     to: string,
     name: string,
     booking: BookingMail | null,
@@ -160,34 +187,34 @@ export class BookingMailService {
     if (!booking) {
       throw new Error('Payment failure mail is missing its booking');
     }
-    const payment = this.paymentFor(booking, payload);
-    const amount = formatMoney(
-      payment?.amountMinor ?? booking.totalMinor,
-      payment?.currency ?? booking.currency,
-    );
-    const reason =
-      payment?.failureMessage?.trim() || 'The payment did not go through.';
-    const hold =
-      booking.expiresAt && booking.expiresAt.getTime() > Date.now()
-        ? html`<p>Your tickets stay held until ${formatWhen(booking.expiresAt)}. You can try the payment again from your booking page.</p>`
-        : html`<p>If the hold has ended, start a new booking to try again.</p>`;
-
-    await this.mailer.send({
+    const amount = this.amountOf(booking, payload);
+    const reason = this.paymentFor(booking, payload)?.failureMessage?.trim();
+    const held = booking.expiresAt && booking.expiresAt.getTime() > Date.now() ? booking.expiresAt : null;
+    const eventUrl = this.eventUrl(booking);
+    await this.send({
+      key,
       to,
       subject: `Payment failed for ${booking.event.title}`,
-      html: html`
-        <p>Hi ${name},</p>
-        <p>Your payment of <strong>${amount}</strong> for ${booking.event.title} failed.</p>
-        <p>${reason}</p>
-        ${this.eventBlock(booking)}
-        ${hold}
+      face: {
+        title: "Your payment didn't go through",
+        preview: held ? `Your tickets are held until ${formatWhen(held)}.` : 'Your tickets are not booked yet.',
+        event: eventOf(booking),
+      },
+      body: html`
+        ${para(`Hi ${name}, your payment of ${amount} failed, so your tickets aren't booked yet.`)}
+        ${facts([...(reason ? [['Reason', reason] as [string, string]] : []), ['To pay', amount], ...bookingFacts(booking)])}
+        ${para(
+          held
+            ? `We are holding your tickets until ${formatWhen(held)}. Go back to your booking page to try the payment again.`
+            : 'We are no longer holding your tickets, but you can choose them again.',
+        )}
+        ${!held && eventUrl ? button('Choose tickets again', eventUrl) : html``}
       `,
-      idempotencyKey: notificationId,
     });
   }
 
   private async sendTickets(
-    notificationId: string,
+    key: string,
     to: string,
     name: string,
     booking: BookingMail | null,
@@ -203,85 +230,110 @@ export class BookingMailService {
     }
 
     const secret = this.config.getOrThrow<string>('TICKET_TOKEN_SECRET');
-    const attachments: {
-      cid: string;
-      filename: string;
-      content: Buffer;
-      contentType: string;
-    }[] = [];
+    const attachments: Picture[] = [];
     const rows: SafeHtml[] = [];
+    const total = booking.tickets.length;
 
-    for (const ticket of booking.tickets) {
-      const code = ticket.tokenCiphertext
-        ? decryptTicketToken(ticket.tokenCiphertext, secret)
-        : '';
-      const cid = `ticket-${ticket.position}@tavaro.mail`;
+    for (const { position, tokenCiphertext, ticketType } of booking.tickets) {
+      const code = tokenCiphertext ? decryptTicketToken(tokenCiphertext, secret) : '';
+      const cid = code ? `ticket-${position}@tavaro.mail` : '';
       if (code) {
         attachments.push({
           cid,
-          filename: `ticket-${ticket.position}.png`,
+          filename: `ticket-${position}.png`,
           content: await QRCode.toBuffer(code, {
             errorCorrectionLevel: 'M',
-            margin: 1,
-            width: 320,
+            margin: 4, // the white edge scanners need
+            width: 464, // drawn at half this, so it stays sharp on phones
             type: 'png',
           }),
           contentType: 'image/png',
         });
       }
-      rows.push(html`
-        <table style="margin: 16px 0; border-collapse: collapse;">
-          <tr>
-            <td style="padding-right: 16px; vertical-align: top;">
-              ${
-                code
-                  ? html`<img src="cid:${cid}" alt="QR code for ticket ${String(ticket.position)}" width="180" height="180" />`
-                  : html`<p>QR unavailable</p>`
-              }
-            </td>
-            <td style="vertical-align: top;">
-              <p><strong>${ticket.ticketType.name}</strong></p>
-              <p>Ticket ${String(ticket.position)}</p>
-              ${code ? html`<p>Code: ${code}</p>` : html``}
-              <p>Show this QR at the gate.</p>
-            </td>
-          </tr>
-        </table>
-      `);
+      rows.push(ticket({ name: ticketType.name, count: total > 1 ? `Ticket ${position} of ${total}` : '', cid, code }));
     }
 
-    await this.mailer.send({
+    const many = total > 1;
+    const eventUrl = this.eventUrl(booking);
+    await this.send({
+      key,
       to,
       subject: `Your tickets for ${booking.event.title}`,
-      html: html`
-        <p>Hi ${name},</p>
-        <p>Your tickets for ${booking.event.title} are ready.</p>
-        ${this.eventBlock(booking)}
+      face: {
+        title: many ? 'Your tickets are ready' : 'Your ticket is ready',
+        preview: `Keep this email. You need the QR ${many ? 'codes' : 'code'} at the gate.`,
+        event: eventOf(booking),
+      },
+      body: html`
+        ${para(`Hi ${name}, you're booked. ${many ? 'Each ticket has its own QR code. Show them at the gate.' : 'Show this QR code at the gate.'}`)}
+        ${booking.code ? facts([['Booking', booking.code]]) : html``}
         ${rows}
+        ${eventUrl ? button('See the event', eventUrl) : html``}
       `,
       attachments,
-      idempotencyKey: notificationId,
     });
   }
 
-  private eventBlock(booking: BookingMail): SafeHtml {
-    const startsAt = booking.slot?.startsAt ?? booking.event.startsAt;
+  private async sendCancelled(key: string, to: string, name: string, booking: BookingMail, wholeEvent: boolean): Promise<void> {
+    const { title } = booking.event;
+    const amount = formatMoney(booking.totalMinor, booking.currency);
+    const paid = booking.totalMinor > 0;
+    await this.send({
+      key,
+      to,
+      subject: wholeEvent ? `${title} is cancelled` : `Your booking for ${title} is cancelled`,
+      face: {
+        title: wholeEvent ? 'This event is cancelled' : 'Your booking is cancelled',
+        preview: paid ? `Your tickets no longer work. We will return ${amount}.` : 'Your tickets no longer work.',
+        event: eventOf(booking),
+        off: true,
+      },
+      body: html`
+        ${para(`Hi ${name}, ${wholeEvent ? `we're sorry, ${title} will not take place.` : `your booking for ${title} has been cancelled.`} Your tickets no longer work, so please don't bring them to the gate.`)}
+        ${facts([...(paid ? [['We will return', amount] as [string, string]] : []), ...bookingFacts(booking)])}
+        ${paid ? para('We will email you again when your refund is sent.') : html``}
+      `,
+    });
+  }
+
+  private async sendRefund(key: string, to: string, name: string, booking: BookingMail, payload: Record<string, unknown>): Promise<void> {
+    const amount = formatMoney(typeof payload.amountMinor === 'number' ? payload.amountMinor : booking.totalMinor, booking.currency);
+    await this.send({
+      key,
+      to,
+      subject: `Your refund for ${booking.event.title}`,
+      face: { title: 'Your refund has been sent', preview: `${amount} for ${booking.event.title}.` },
+      body: html`
+        ${para(`Hi ${name}, we have returned your money for ${booking.event.title}.`)}
+        ${facts([['Refund', amount], ...bookingFacts(booking)])}
+        ${payload.direct ? html`` : para('It can take 5 to 7 working days to reach your account.')}
+      `,
+    });
+  }
+
+  private async sendReminder(key: string, to: string, name: string, booking: BookingMail): Promise<void> {
+    const eventUrl = this.eventUrl(booking);
+    await this.send({
+      key,
+      to,
+      subject: `Reminder: ${booking.event.title}`,
+      face: { title: 'See you soon', preview: `${booking.event.title} is almost here. Keep your QR codes ready.`, event: eventOf(booking) },
+      body: html`
+        ${para(`Hi ${name}, ${booking.event.title} is almost here. Your QR codes are in the email called "Your tickets for ${booking.event.title}". Keep them ready for the gate.`)}
+        ${facts(bookingFacts(booking))}
+        ${eventUrl ? button('See the event', eventUrl) : html``}
+      `,
+    });
+  }
+
+  private eventUrl(booking: BookingMail): string {
     const site = this.siteUrl();
-    const eventUrl = site
-      ? `${site.replace(/\/$/, '')}/events/${booking.event.slug}`
-      : '';
-    return html`
-      <p>
-        ${booking.code ? html`Booking ${booking.code}<br />` : html``}
-        ${formatWhen(startsAt)}<br />
-        ${booking.event.venue.name}, ${booking.event.venue.city}
-      </p>
-      ${
-        eventUrl
-          ? html`<p><a href="${eventUrl}">View the event</a></p>`
-          : html``
-      }
-    `;
+    return site ? `${site.replace(/\/$/, '')}/events/${booking.event.slug}` : '';
+  }
+
+  private amountOf(booking: BookingMail, payload: Record<string, unknown>): string {
+    const payment = this.paymentFor(booking, payload);
+    return formatMoney(payment?.amountMinor ?? booking.totalMinor, payment?.currency ?? booking.currency);
   }
 
   private paymentFor(
@@ -342,24 +394,21 @@ export class BookingMailService {
     });
   }
 
-  async sendPayLink(input: {
-    to: string;
-    name: string;
-    event: string;
-    url: string;
-    totalMinor: number;
-    payBy: Date;
-  }) {
-    const amount = `₹${(input.totalMinor / 100).toLocaleString('en-IN')}`;
-    const when = input.payBy.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
-    await this.mailer.send({
+  async sendPayLink(input: { bookingId: string; to: string; name: string; url: string; payBy: Date }): Promise<void> {
+    const booking = await this.loadBooking(input.bookingId);
+    if (!booking) {
+      throw new Error('Payment link mail is missing its booking');
+    }
+    const amount = formatMoney(booking.totalMinor, booking.currency);
+    const by = formatWhen(input.payBy);
+    await this.send({
       to: input.to,
-      subject: `Pay for ${input.event}`,
-      html: html`
-        <p>Hi ${input.name},</p>
-        <p>Please pay ${amount} for ${input.event}.</p>
-        <p><a href="${input.url}">Pay now</a></p>
-        <p>This link is open until ${when}.</p>
+      subject: `Pay for ${booking.event.title}`,
+      face: { title: 'Your tickets are held for you', preview: `Pay ${amount} by ${by} to keep them.`, event: eventOf(booking) },
+      body: html`
+        ${para(`Hi ${input.name}, pay by ${by} to keep your tickets. After that they go back on sale.`)}
+        ${facts([['To pay', amount], ...bookingFacts(booking)])}
+        ${button(`Pay ${amount}`, input.url)}
       `,
     });
   }
@@ -371,78 +420,37 @@ export class BookingMailService {
       ''
     );
   }
-
-  private noticeSubject(type: string, booking: BookingMail | null): string {
-    if (type === 'refund.updated') {
-      return booking
-        ? `Refund update for ${booking.event.title}`
-        : 'Refund update';
-    }
-    if (type === 'event.reminder') {
-      return booking
-        ? `Reminder: ${booking.event.title}`
-        : 'Event reminder';
-    }
-    return 'Tavaro update';
-  }
-
-  private noticeBody(
-    type: string,
-    booking: BookingMail | null,
-    payload: Record<string, unknown>,
-  ): string {
-    if (type === 'refund.updated') {
-      const amount =
-        typeof payload.amountMinor === 'number' && booking
-          ? formatMoney(payload.amountMinor, booking.currency)
-          : '';
-      return amount
-        ? `A refund of ${amount} was updated for ${booking?.event.title ?? 'your booking'}.`
-        : 'A refund on your booking was updated.';
-    }
-    if (type === 'event.reminder') {
-      const title =
-        booking?.event.title ||
-        (typeof payload.title === 'string' ? payload.title : 'your event');
-      return `${title} starts within a day. Keep your ticket QR ready for the gate.`;
-    }
-    return 'There is an update on your Tavaro booking.';
-  }
 }
 
-function authCopy(type: string, token: string): { subject: string; html: SafeHtml } {
+type Picture = { cid: string; filename: string; content: Buffer; contentType: string };
+
+function eventOf(booking: BookingMail): NonNullable<Face['event']> {
+  const { title, startsAt, venue } = booking.event;
+  return { title, startsAt: booking.slot?.startsAt ?? startsAt, place: `${venue.name}, ${venue.city}` };
+}
+
+function bookingFacts(booking: BookingMail): [string, string][] {
+  return [
+    ['Tickets', booking.items.map((item) => `${item.quantity} ${item.name}`).join(', ')],
+    ...(booking.code ? [['Booking', booking.code] as [string, string]] : []),
+  ];
+}
+
+function authCopy(type: string): { subject: string; text: string; code: string } {
   if (type === 'PASSWORD_RESET') {
-    return {
-      subject: 'Reset your Tavaro password',
-      html: html`
-        <p>Use this code to reset your password:</p>
-        <p><strong>${token}</strong></p>
-        <p>If you did not ask for this, you can ignore the email.</p>
-      `,
-    };
+    return { subject: 'Reset your Tavaro password', text: 'Use this code to choose a new password. If you did not ask for it, you can ignore this email.', code: 'Code' };
   }
   if (type === 'ORGANIZER_INVITE') {
-    return {
-      subject: 'You were invited to an organizer team',
-      html: html`
-        <p>You were invited to join an organizer team on Tavaro.</p>
-        <p>Invite reference: ${token}</p>
-      `,
-    };
+    return { subject: 'You were invited to an organizer team', text: 'You were invited to join an organizer team on Tavaro.', code: 'Invite reference' };
   }
-  return {
-    subject: 'Verify your Tavaro email',
-    html: html`
-      <p>Use this code to verify your email:</p>
-      <p><strong>${token}</strong></p>
-    `,
-  };
+  return { subject: 'Verify your Tavaro email', text: 'Use this code to confirm your email address.', code: 'Code' };
 }
 
 export function formatMoney(amountMinor: number, currency: string): string {
   return new Intl.NumberFormat('en-IN', {
     style: 'currency',
     currency,
+    trailingZeroDisplay: 'stripIfInteger',
   }).format(amountMinor / 100);
 }
 
@@ -451,7 +459,9 @@ export function formatWhen(value: Date): string {
     dateStyle: 'medium',
     timeStyle: 'short',
     timeZone: 'Asia/Kolkata',
-  }).format(value);
+  })
+    .format(value)
+    .replace(/[AP]M$/, (half) => half.toLowerCase());
 }
 
 function asRecord(value: unknown): Record<string, unknown> {

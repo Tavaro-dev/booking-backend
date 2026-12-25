@@ -45,42 +45,47 @@ export class EventReminderWorker implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /** One email per booking, the day before its date. Most guests have no account, so this goes by booking. */
   async enqueueDueReminders(): Promise<number> {
-    const now = new Date();
-    const horizon = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-    const events = await this.prisma.event.findMany({
+    const day = 24 * 60 * 60 * 1000;
+    const soon = { gt: new Date(), lte: new Date(Date.now() + day) };
+    const bookings = await this.prisma.booking.findMany({
       where: {
-        status: 'PUBLISHED',
-        startsAt: { gt: now, lte: horizon },
+        status: 'CONFIRMED',
+        event: { status: 'PUBLISHED' },
+        OR: [
+          { slot: { startsAt: soon } },
+          { slotId: null, event: { startsAt: soon } },
+        ],
       },
-      select: { id: true, title: true, startsAt: true },
-      take: 20,
+      select: {
+        id: true,
+        userId: true,
+        buyerEmail: true,
+        confirmedAt: true,
+        slot: { select: { startsAt: true } },
+        event: { select: { startsAt: true } },
+      },
     });
-
-    let queued = 0;
-    for (const event of events) {
-      const tickets = await this.prisma.ticket.findMany({
-        where: { eventId: event.id, status: { in: ['VALID', 'CHECKED_IN'] } },
-        select: { userId: true },
-        distinct: ['userId'],
+    const key = (id: string) => `event-reminder:${id}`;
+    const sent = await this.prisma.notification.findMany({
+      where: { dedupeKey: { in: bookings.map((booking) => key(booking.id)) } },
+      select: { dedupeKey: true },
+    });
+    const done = new Set(sent.map((row) => row.dedupeKey));
+    const due = bookings.filter((booking) => {
+      const startsAt = booking.slot?.startsAt ?? booking.event.startsAt;
+      // Someone who booked in the last day has only just had their tickets.
+      const early = (booking.confirmedAt?.getTime() ?? 0) <= startsAt.getTime() - day;
+      return early && (booking.buyerEmail || booking.userId) && !done.has(key(booking.id));
+    });
+    for (const booking of due) {
+      await this.notifications.enqueueBooking(booking, {
+        type: 'event.reminder',
+        dedupeKey: key(booking.id),
+        payload: {},
       });
-      for (const ticket of tickets) {
-        if (!ticket.userId) {
-          continue;
-        }
-        await this.notifications.enqueue({
-          userId: ticket.userId,
-          type: 'event.reminder',
-          dedupeKey: `event-reminder:${event.id}:${ticket.userId}`,
-          payload: {
-            eventId: event.id,
-            title: event.title,
-            startsAt: event.startsAt.toISOString(),
-          },
-        });
-        queued += 1;
-      }
     }
-    return queued;
+    return due.length;
   }
 }

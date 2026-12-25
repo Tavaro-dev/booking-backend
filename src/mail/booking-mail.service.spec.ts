@@ -72,7 +72,7 @@ describe('BookingMailService', () => {
 
     const sent = mailbox.assertSent({ to: 'ada@example.com' });
     expect(sent.subject).toBe('Payment received for Night Market');
-    expect(sent.html).toContain('₹1,250.00');
+    expect(sent.html).toContain('₹1,250<');
     expect(sent.html).toContain('TVR123');
   });
 
@@ -119,6 +119,38 @@ describe('BookingMailService', () => {
     expect(sent.html).toContain('cid:ticket-1@tavaro.mail');
     expect(sent.html).toContain('GATECODE1');
     expect(sent.attachment('ticket-1.png').contentType).toBe('image/png');
+    expect(sent.html).toContain('cid:logo@tavaro.mail');
+    expect(sent.attachment('tavaro.png').contentType).toBe('image/png');
+  });
+
+  const notice = async (type: string, status: string, payload: object = {}, totalMinor = 125000) => {
+    prisma.booking.findUnique.mockResolvedValue(sampleBooking({ status, totalMinor }));
+    await mail.deliver({ id: `note-${type}`, type, payload: { bookingId: 'booking-1', to: 'ada@example.com', ...payload }, user: null });
+    return mailbox.mails.at(-1);
+  };
+
+  it('says a booking or the whole event is cancelled, and what comes back', async () => {
+    const one = await notice('booking.cancelled', 'REFUND_DUE', { wholeEvent: false });
+    expect(one?.subject).toBe('Your booking for Night Market is cancelled');
+    expect(one?.html).toContain('₹1,250<');
+    expect(one?.html).toContain('no longer work');
+    expect(one?.html).not.toContain('View the event');
+    const free = await notice('booking.cancelled', 'CANCELLED', { wholeEvent: true }, 0);
+    expect(free?.subject).toBe('Night Market is cancelled');
+    expect(free?.html).not.toContain('₹');
+  });
+
+  it('says a refund was sent, and only talks about banks for online payments', async () => {
+    expect((await notice('refund.updated', 'REFUNDED', { amountMinor: 125000 }))?.html).toContain('working days');
+    expect((await notice('refund.updated', 'REFUNDED', { amountMinor: 125000, direct: true }))?.html).not.toContain('working days');
+  });
+
+  it('reminds with the time and place, but never for a cancelled booking', async () => {
+    const sent = await notice('event.reminder', 'CONFIRMED');
+    expect(sent?.subject).toBe('Reminder: Night Market');
+    expect(sent?.html).toContain('Town Hall');
+    mailbox.clear();
+    expect(await notice('event.reminder', 'REFUND_DUE')).toBeUndefined();
   });
 });
 

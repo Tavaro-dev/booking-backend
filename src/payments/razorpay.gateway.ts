@@ -70,6 +70,15 @@ export class RazorpayGateway implements PaymentGateway {
     };
   }
 
+  async findRefund(paymentId: string): Promise<GatewayRefund | undefined> {
+    const refunds = await this.request<{ items: RazorpayRefundResponse[] }>(
+      `/payments/${paymentId}/refunds`,
+    );
+    return refunds.items
+      .map((refund) => this.toRefund(refund))
+      .find((refund) => refund.status !== 'failed');
+  }
+
   async refundPayment(input: {
     paymentId: string;
     amountMinor: number;
@@ -81,6 +90,10 @@ export class RazorpayGateway implements PaymentGateway {
         body: { amount: input.amountMinor },
       },
     );
+    return this.toRefund(refund);
+  }
+
+  private toRefund(refund: RazorpayRefundResponse): GatewayRefund {
     return {
       id: refund.id,
       paymentId: refund.payment_id,

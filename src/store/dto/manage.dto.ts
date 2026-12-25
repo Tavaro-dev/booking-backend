@@ -1,6 +1,8 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  IsArray,
   IsBoolean,
   IsEmail,
   IsIn,
@@ -8,10 +10,12 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  Matches,
   Max,
   MaxLength,
   Min,
   MinLength,
+  ValidateNested,
 } from 'class-validator';
 
 export class ManageEventDto {
@@ -117,6 +121,82 @@ export class ManageTicketDto {
   @IsOptional()
   @IsObject()
   rules?: Record<string, unknown>;
+}
+
+export class ManageQuestionDto {
+  @ApiProperty()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(40)
+  id: string;
+
+  @ApiProperty()
+  @IsString()
+  @Matches(/\S/)
+  @MaxLength(300)
+  text: string;
+
+  @ApiProperty()
+  @IsIn(['short', 'long', 'one', 'many', 'yesno', 'number', 'date', 'agree'])
+  kind: string;
+
+  @ApiProperty()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @IsString({ each: true })
+  @MaxLength(200, { each: true })
+  choices: string[];
+
+  @ApiProperty()
+  @IsBoolean()
+  required: boolean;
+
+  @ApiProperty({ enum: ['before', 'after'] })
+  @IsIn(['before', 'after'])
+  when: 'before' | 'after';
+
+  /** Ticket keys. Null asks everyone. */
+  @ApiPropertyOptional({ type: [String], nullable: true })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(100)
+  @IsString({ each: true })
+  to?: string[] | null;
+}
+
+export class ManageNoteDto {
+  @ApiProperty()
+  @IsString()
+  @MaxLength(2000)
+  note: string;
+}
+
+export class ManageFormDto {
+  @ApiProperty({ type: [ManageQuestionDto] })
+  @IsArray()
+  @ArrayMaxSize(50)
+  @ValidateNested({ each: true })
+  @Type(() => ManageQuestionDto)
+  questions: ManageQuestionDto[];
+
+  @ApiProperty()
+  @IsBoolean()
+  each: boolean;
+
+  @ApiProperty()
+  @IsBoolean()
+  canEdit: boolean;
+
+  @ApiProperty()
+  @IsInt()
+  @Min(5)
+  @Max(60)
+  minutes: number;
+
+  @ApiProperty()
+  @IsString()
+  @MaxLength(1000)
+  formNote: string;
 }
 
 export class StaffCreateDto {

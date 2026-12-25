@@ -58,6 +58,10 @@ export class MockPaymentGateway implements PaymentGateway {
     return payment;
   }
 
+  findRefund(): Promise<GatewayRefund | undefined> {
+    return Promise.resolve(undefined);
+  }
+
   async refundPayment(input: {
     paymentId: string;
     amountMinor: number;

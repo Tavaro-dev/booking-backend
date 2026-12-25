@@ -47,6 +47,8 @@ import {
 import {
   ManageCapacityDto,
   ManageEventDto,
+  ManageFormDto,
+  ManageNoteDto,
   ManageSlotDto,
   ManageTicketDto,
   StaffActiveDto,
@@ -285,6 +287,16 @@ export class StoreController {
   }
 
   @ApiBearerAuth()
+  @Patch('store/manage/events/:id/form')
+  saveForm(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: ManageFormDto,
+  ) {
+    return this.store.saveForm(user, id, dto);
+  }
+
+  @ApiBearerAuth()
   @HttpCode(200)
   @Post('store/manage/events/:id/publish')
   publish(@CurrentUser() user: AuthUser, @Param('id') id: string) {
@@ -381,6 +393,28 @@ export class StoreController {
   }
 
   @ApiBearerAuth()
+  @Get('store/manage/bookings')
+  allBookings(@CurrentUser() user: AuthUser) {
+    return this.store.listAllBookings(user);
+  }
+
+  @ApiBearerAuth()
+  @Get('store/manage/bookings/:id/customer-note')
+  customerNote(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.store.customerNote(user, id);
+  }
+
+  @ApiBearerAuth()
+  @Put('store/manage/bookings/:id/customer-note')
+  saveCustomerNote(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ManageNoteDto,
+  ) {
+    return this.store.saveCustomerNote(user, id, dto.note);
+  }
+
+  @ApiBearerAuth()
   @Get('store/manage/events/:id/bookings')
   bookings(
     @CurrentUser() user: AuthUser,
@@ -420,6 +454,16 @@ export class StoreController {
 
   @ApiBearerAuth()
   @HttpCode(200)
+  @Post('store/manage/bookings/:id/tickets')
+  sendTickets(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.store.sendTickets(user, id);
+  }
+
+  @ApiBearerAuth()
+  @HttpCode(200)
   @Post('store/manage/bookings/:id/refunded')
   markRefunded(
     @CurrentUser() user: AuthUser,
@@ -438,6 +482,15 @@ export class StoreController {
   @Post('store/staff')
   addStaff(@CurrentUser() user: AuthUser, @Body() dto: StaffCreateDto) {
     return this.store.addStaff(user, dto);
+  }
+
+  @ApiBearerAuth()
+  @Post('store/staff/:id/password')
+  resetStaffPassword(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.store.resetStaffPassword(user, id);
   }
 
   @ApiBearerAuth()

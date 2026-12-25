@@ -9,12 +9,14 @@ import { PAYMENT_GATEWAY } from './payment-gateway.js';
 import { PaymentsController } from './payments.controller.js';
 import { PaymentsService } from './payments.service.js';
 import { RazorpayGateway } from './razorpay.gateway.js';
+import { RefundRetryWorker } from './refund-retry.worker.js';
 
 @Module({
   imports: [PrismaModule, RedisModule, BookingsModule, NotificationsModule],
   controllers: [PaymentsController],
   providers: [
     PaymentsService,
+    RefundRetryWorker,
     MockPaymentGateway,
     RazorpayGateway,
     {

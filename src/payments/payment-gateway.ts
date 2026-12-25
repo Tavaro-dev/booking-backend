@@ -29,6 +29,8 @@ export interface PaymentGateway {
     bookingId: string;
   }): Promise<GatewayOrder>;
   fetchPayment(paymentId: string): Promise<GatewayPayment>;
+  /** The payment's refund that is under way or done, if there is one. */
+  findRefund(paymentId: string): Promise<GatewayRefund | undefined>;
   refundPayment(input: {
     paymentId: string;
     amountMinor: number;

@@ -290,6 +290,7 @@ model Organizer {
   venues  Venue[]
   coupons      Coupon[]
   settlements  Settlement[]
+  customerNotes CustomerNote[]
 
   @@index([ownerUserId])
   @@index([status])
@@ -608,6 +609,8 @@ model Payment {
   amountMinor        Int             @map("amount_minor")
   currency           String          @default("INR") @db.Char(3)
   status             PaymentStatus   @default(CREATED)
+  /// cash, upi, bank or cheque, when the team collected the money themselves.
+  paidBy             String?         @map("paid_by")
   failureCode        String?         @map("failure_code")
   failureMessage     String?         @map("failure_message")
   paidAt             DateTime?       @map("paid_at") @db.Timestamptz(6)
@@ -935,4 +938,17 @@ model ListEntry {
   @@id([guestId, slotId, place])
   @@index([slotId])
   @@map("list_entries")
+}
+
+model CustomerNote {
+  organizerId String   @map("organizer_id") @db.Uuid
+  /// The customer's email, or their phone or booking id when they gave none.
+  customer    String
+  note        String
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organizer Organizer @relation(fields: [organizerId], references: [id], onDelete: Cascade)
+
+  @@id([organizerId, customer])
+  @@map("customer_notes")
 }
