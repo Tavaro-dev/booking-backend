@@ -19,6 +19,7 @@ import { NotificationsService } from '../notifications/notifications.service.js'
 import type { AuthUser } from '../auth/types/auth-user.js';
 import { bookingFingerprint, priceLines } from './booking-pricing.js';
 import type { CreateBookingDto } from './dto/create-booking.dto.js';
+import { parseRules } from '../store/offer.js';
 
 const HOLD_STATUSES: BookingStatus[] = [
   'PENDING',
@@ -231,7 +232,9 @@ export class BookingsService {
         return 'already_confirmed' as const;
       }
       if (current.expiresAt && current.expiresAt.getTime() <= Date.now()) {
-        if (current.slotId && HOLD_STATUSES.includes(current.status)) {
+        // A guest who paid just after their time ran out still gets their tickets if there's room.
+        const open = HOLD_STATUSES.includes(current.status) || current.status === 'EXPIRED';
+        if (current.slotId && open) {
           const fits = await this.guestSlotFits(tx, current.id, current.slotId);
           if (fits) {
             await tx.booking.update({
@@ -244,9 +247,12 @@ export class BookingsService {
         if (HOLD_STATUSES.includes(current.status)) {
           await this.releaseHeldInventory(tx, current.reservations, 'EXPIRED');
           await this.coupons.releaseForBooking(tx, current.id);
+        }
+        if (open) {
+          // Settled here, so a repeated payment message can't book it while the refund is being made.
           await tx.booking.update({
             where: { id: current.id },
-            data: { status: 'EXPIRED' },
+            data: { status: current.slotId && current.totalMinor > 0 ? 'REFUND_DUE' : 'EXPIRED' },
           });
         }
         return 'unpayable' as const;
@@ -617,9 +623,9 @@ export class BookingsService {
     await tx.$queryRaw`SELECT id FROM event_slots WHERE id = ${slotId}::uuid FOR UPDATE`;
     const slot = await tx.eventSlot.findUnique({
       where: { id: slotId },
-      include: { event: true },
+      include: { event: { include: { ticketTypes: true } } },
     });
-    if (!slot || slot.event.status === 'CANCELLED') {
+    if (!slot || slot.event.status === 'CANCELLED' || slot.startsAt.getTime() <= Date.now()) {
       return false;
     }
     const items = await tx.bookingItem.findMany({ where: { bookingId } });
@@ -666,6 +672,22 @@ export class BookingsService {
         0,
       );
       if (used + item.quantity > type.quantity) {
+        return false;
+      }
+    }
+    const rules = new Map(slot.event.ticketTypes.map((type) => [type.id, parseRules(type.rules)]));
+    const inSection = (rows: typeof items, section: string) =>
+      rows
+        .filter((row) => rules.get(row.ticketTypeId)?.section === section)
+        .reduce((n, row) => n + row.quantity * row.admits, 0);
+    const sold = live.flatMap((row) => row.items);
+    for (const item of items) {
+      const { section = '', places = null } = rules.get(item.ticketTypeId) ?? {};
+      if (
+        section &&
+        places !== null &&
+        inSection(sold, section) + inSection(items, section) > places
+      ) {
         return false;
       }
     }

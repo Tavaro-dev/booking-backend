@@ -337,6 +337,100 @@ describe('Payments (e2e)', () => {
     expect(confirmed.status).toBe('CONFIRMED');
   });
 
+  /** A guest's booking on a slot, closed because their time to pay ran out. */
+  async function lateGuest(slot: { capacity?: number; startsAt?: Date } = {}) {
+    const booking = await createBooking();
+    const order = await createOrder(booking.id);
+    const { id: slotId } = await prisma.eventSlot.create({
+      data: {
+        eventId,
+        startsAt:
+          slot.startsAt ?? new Date(Date.UTC(2027, 8, 1) + Math.floor(Math.random() * 1e9)),
+        capacity: slot.capacity ?? 1,
+      },
+    });
+    await prisma.booking.update({
+      where: { id: booking.id },
+      data: {
+        slotId,
+        tokenHash: `phase5-late-${booking.id}`,
+        expiresAt: new Date(Date.now() - 60_000),
+      },
+    });
+    await bookings.expireDue();
+    const paid = async (key: string) => {
+      const signed = signedWebhook(
+        {
+          event: 'payment.captured',
+          payload: {
+            payment: {
+              entity: {
+                id: `pay_ok_${order.providerOrderId}`,
+                order_id: order.providerOrderId,
+                amount: priceMinor,
+                currency: 'INR',
+              },
+            },
+          },
+        },
+        `phase5-late-${key}-${booking.id}`,
+      );
+      await request(app.getHttpServer())
+        .post('/api/v1/payments/webhooks/razorpay')
+        .set('Content-Type', 'application/json')
+        .set('X-Razorpay-Signature', signed.signature)
+        .set('X-Razorpay-Event-Id', signed.eventId)
+        .send(signed.raw)
+        .expect(200);
+      const row = await prisma.booking.findUniqueOrThrow({
+        where: { id: booking.id },
+        include: { tickets: true, refunds: true },
+      });
+      return { status: row.status, tickets: row.tickets.length, refunds: row.refunds.length };
+    };
+    return { id: booking.id, slotId, paid };
+  }
+
+  it('gives a guest who paid late their tickets while there is room', async () => {
+    const late = await lateGuest();
+    const closed = await prisma.booking.findUniqueOrThrow({ where: { id: late.id } });
+    expect(closed.status).toBe('EXPIRED');
+    expect(await late.paid('one')).toEqual({ status: 'CONFIRMED', tickets: 1, refunds: 0 });
+  });
+
+  it('refunds a late guest when it is full, and never books them after that', async () => {
+    const late = await lateGuest({ capacity: 0 });
+    const refunded = { status: 'REFUND_DUE', tickets: 0, refunds: 1 };
+    expect(await late.paid('one')).toEqual(refunded);
+    await prisma.eventSlot.update({ where: { id: late.slotId }, data: { capacity: 5 } });
+    expect(await late.paid('two')).toEqual(refunded);
+
+    // refused in one step, so a second message can't book it before the refund is made
+    const next = await lateGuest({ capacity: 0 });
+    expect(await bookings.confirmPaid(next.id)).toBe('unpayable');
+    await prisma.eventSlot.update({ where: { id: next.slotId }, data: { capacity: 5 } });
+    expect(await bookings.confirmPaid(next.id)).toBe('unpayable');
+  });
+
+  it('refunds a late guest once the event has started', async () => {
+    const late = await lateGuest({ startsAt: new Date(Date.now() - 1000) });
+    expect(await late.paid('one')).toEqual({ status: 'REFUND_DUE', tickets: 0, refunds: 1 });
+  });
+
+  it('refunds a late guest when their section is full', async () => {
+    const late = await lateGuest({ capacity: 5 });
+    const other = await createBooking();
+    await prisma.booking.update({
+      where: { id: other.id },
+      data: { slotId: late.slotId, status: 'CONFIRMED' },
+    });
+    const where = { id: ticketTypeId };
+    await prisma.ticketType.update({ where, data: { rules: { section: 'Lawn', places: 1 } } });
+    const got = await late.paid('one');
+    await prisma.ticketType.update({ where, data: { rules: {} } });
+    expect(got).toEqual({ status: 'REFUND_DUE', tickets: 0, refunds: 1 });
+  });
+
   it('makes each ticket once when two payment messages are handled together', async () => {
     const booking = await createBooking();
     await bookings.confirm(booking.id);
