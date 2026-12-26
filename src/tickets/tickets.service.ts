@@ -31,59 +31,63 @@ export class TicketsService {
   ) {}
 
   async issueForBooking(bookingId: string): Promise<void> {
-    const booking = await this.prisma.booking.findUnique({
-      where: { id: bookingId },
-      include: { items: true, tickets: { select: { id: true } } },
-    });
-    if (!booking || booking.status !== 'CONFIRMED') {
-      return;
-    }
-
-    const expected = booking.items.reduce(
-      (sum, item) => sum + item.quantity * (item.admits || 1),
-      0,
-    );
-    if (booking.tickets.length >= expected) {
-      return;
-    }
-
-    const secret = this.config.getOrThrow<string>('TICKET_TOKEN_SECRET');
-    const existingByItem = await this.prisma.ticket.groupBy({
-      by: ['bookingItemId'],
-      where: { bookingId },
-      _count: { _all: true },
-    });
-    const counts = new Map(
-      existingByItem.map((row) => [row.bookingItemId, row._count._all]),
-    );
-
-    const rows: Prisma.TicketCreateManyInput[] = [];
-    let position = booking.tickets.length;
-    for (const item of booking.items) {
-      const people = item.quantity * (item.admits || 1);
-      const already = counts.get(item.id) ?? 0;
-      for (let index = already; index < people; index += 1) {
-        const token = booking.tokenHash
-          ? readableTicketCode()
-          : createOpaqueToken();
-        position += 1;
-        rows.push({
-          bookingId: booking.id,
-          bookingItemId: item.id,
-          eventId: booking.eventId,
-          ticketTypeId: item.ticketTypeId,
-          userId: booking.userId,
-          tokenHash: hashToken(token),
-          tokenCiphertext: encryptTicketToken(token, secret),
-          position,
-          status: 'VALID',
-        });
+    await this.prisma.$transaction(async (tx) => {
+      // Razorpay reports one payment twice at the same moment. The second waits here, then finds the tickets made.
+      await tx.$queryRaw`SELECT id FROM bookings WHERE id = ${bookingId}::uuid FOR UPDATE`;
+      const booking = await tx.booking.findUnique({
+        where: { id: bookingId },
+        include: { items: true, tickets: { select: { id: true } } },
+      });
+      if (!booking || booking.status !== 'CONFIRMED') {
+        return;
       }
-    }
 
-    if (rows.length > 0) {
-      await this.prisma.ticket.createMany({ data: rows });
-    }
+      const expected = booking.items.reduce(
+        (sum, item) => sum + item.quantity * (item.admits || 1),
+        0,
+      );
+      if (booking.tickets.length >= expected) {
+        return;
+      }
+
+      const secret = this.config.getOrThrow<string>('TICKET_TOKEN_SECRET');
+      const existingByItem = await tx.ticket.groupBy({
+        by: ['bookingItemId'],
+        where: { bookingId },
+        _count: { _all: true },
+      });
+      const counts = new Map(
+        existingByItem.map((row) => [row.bookingItemId, row._count._all]),
+      );
+
+      const rows: Prisma.TicketCreateManyInput[] = [];
+      let position = booking.tickets.length;
+      for (const item of booking.items) {
+        const people = item.quantity * (item.admits || 1);
+        const already = counts.get(item.id) ?? 0;
+        for (let index = already; index < people; index += 1) {
+          const token = booking.tokenHash
+            ? readableTicketCode()
+            : createOpaqueToken();
+          position += 1;
+          rows.push({
+            bookingId: booking.id,
+            bookingItemId: item.id,
+            eventId: booking.eventId,
+            ticketTypeId: item.ticketTypeId,
+            userId: booking.userId,
+            tokenHash: hashToken(token),
+            tokenCiphertext: encryptTicketToken(token, secret),
+            position,
+            status: 'VALID',
+          });
+        }
+      }
+
+      if (rows.length > 0) {
+        await tx.ticket.createMany({ data: rows });
+      }
+    });
   }
 
   async markRefunded(bookingId: string): Promise<void> {

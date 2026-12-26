@@ -66,14 +66,25 @@ export class ConsistencyMonitor implements OnModuleInit, OnModuleDestroy {
         payments: { none: { status: { in: ['CAPTURED', 'PARTIALLY_REFUNDED'] } } },
       },
     });
+    // Tickets are made just after a booking is confirmed, so the newest get a minute.
+    const wrongTickets = await this.prisma.$queryRaw<{ code: string }[]>`
+      SELECT COALESCE(booking.code, booking.id::text) AS code
+      FROM bookings booking
+      WHERE booking.status = 'CONFIRMED'
+        AND booking.confirmed_at < now() - interval '1 minute'
+        AND (SELECT COUNT(*) FROM tickets WHERE booking_id = booking.id) <> (
+          SELECT COALESCE(SUM(quantity * GREATEST(admits, 1)), 0) FROM booking_items WHERE booking_id = booking.id
+        )
+    `;
     const count =
-      Number(inventoryMismatches[0]?.count ?? 0) + unpaidConfirmed;
+      Number(inventoryMismatches[0]?.count ?? 0) + unpaidConfirmed + wrongTickets.length;
     this.metrics.setInconsistencies(count);
     if (count > 0) {
       this.logger.error({
         alert: 'booking_inconsistency',
         inventoryMismatches: Number(inventoryMismatches[0]?.count ?? 0),
         unpaidConfirmed,
+        wrongTickets: wrongTickets.slice(0, 20).map((row) => row.code),
       });
     }
     return count;

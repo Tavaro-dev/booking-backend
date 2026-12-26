@@ -1305,6 +1305,15 @@ export class StoreService {
       },
       orderBy: { confirmedAt: 'desc' },
     });
+    // The newest tickets email of each booking. A send takes seconds, and its retries under a minute.
+    const mails = await this.prisma.$queryRaw<{ id: string; unsent: boolean }[]>`
+      SELECT DISTINCT ON (payload->>'bookingId') payload->>'bookingId' AS id,
+        status <> 'SENT' AND created_at < now() - interval '2 minutes' AS unsent
+      FROM notifications
+      WHERE type = 'tickets.delivered' AND payload->>'bookingId' = ANY(${rows.map((row) => row.id)})
+      ORDER BY payload->>'bookingId', created_at DESC
+    `;
+    const unsent = new Set(mails.filter((mail) => mail.unsent).map((mail) => mail.id));
     return rows.map((row) => ({
       event: row.event.title,
       eventId: row.event.slug,
@@ -1328,6 +1337,7 @@ export class StoreService {
       arrived: row.tickets.filter((ticket) => ticket.checkedInAt).length,
       startsAt: row.slot?.startsAt ?? row.event.startsAt,
       paidAt: row.confirmedAt,
+      ticketsUnsent: row.status === 'CONFIRMED' && unsent.has(row.id),
       tickets: row.items
         .map((item) => `${item.name || 'Ticket'} × ${item.quantity}`)
         .join(', '),

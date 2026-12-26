@@ -790,6 +790,7 @@ model Ticket {
   user        User?       @relation(fields: [userId], references: [id], onDelete: Restrict)
   checkIns    CheckIn[]
 
+  @@unique([bookingId, position])
   @@index([userId, createdAt])
   @@index([eventId, status])
   @@index([bookingId])

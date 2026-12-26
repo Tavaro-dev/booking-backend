@@ -239,10 +239,7 @@ export class PaymentsService {
       await this.failPayment(payment.id, 'PAYMENT_FAILED', 'Payment failed');
       return;
     }
-    if (
-      providerPayment.status !== 'captured' &&
-      providerPayment.status !== 'authorized'
-    ) {
+    if (providerPayment.status !== 'captured') {
       throw new ConflictException('Payment is not complete');
     }
     if (
@@ -300,6 +297,8 @@ export class PaymentsService {
           status: 'CAPTURED',
           paidAt: new Date(),
         },
+      }).catch((error: unknown) => {
+        if (!this.isUniqueViolation(error)) throw error; // someone else on the team pressed it at the same moment
       });
     }
     const result = await this.bookings.confirmPaid(current.id);
@@ -388,10 +387,7 @@ export class PaymentsService {
       await this.failPayment(payment.id, 'PAYMENT_FAILED', 'Payment failed');
       return this.getPayment(user, payment.id);
     }
-    if (
-      providerPayment.status !== 'captured' &&
-      providerPayment.status !== 'authorized'
-    ) {
+    if (providerPayment.status !== 'captured') {
       throw new ConflictException('Payment is not complete');
     }
     if (
@@ -618,7 +614,8 @@ export class PaymentsService {
       }
     }
 
-    if (eventType === 'payment.captured' || eventType === 'payment.authorized') {
+    // "authorized" only means the bank agreed. The money is ours, and the tickets theirs, once it is captured.
+    if (eventType === 'payment.captured') {
       await this.handlePaymentCaptured(payload.payload?.payment?.entity);
     } else if (eventType === 'payment.failed') {
       await this.handlePaymentFailed(payload.payload?.payment?.entity);

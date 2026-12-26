@@ -11,6 +11,9 @@ import {
   checkoutSignature,
   hmacSha256Hex,
 } from '../src/payments/razorpay.signatures.js';
+import { ConsistencyMonitor } from '../src/metrics/consistency.monitor.js';
+import { PaymentsService } from '../src/payments/payments.service.js';
+import { TicketsService } from '../src/tickets/tickets.service.js';
 import { ensureOrganizerCatalog } from './e2e-catalog.js';
 
 const PASSWORD = process.env.SEED_USER_PASSWORD ?? 'DevPassword123!';
@@ -332,6 +335,99 @@ describe('Payments (e2e)', () => {
       where: { id: booking.id },
     });
     expect(confirmed.status).toBe('CONFIRMED');
+  });
+
+  it('makes each ticket once when two payment messages are handled together', async () => {
+    const booking = await createBooking();
+    await bookings.confirm(booking.id);
+    const where = { bookingId: booking.id };
+    await prisma.ticket.deleteMany({ where });
+
+    const tickets = app.get(TicketsService);
+    await Promise.all(
+      Array.from({ length: 5 }, () => tickets.issueForBooking(booking.id)),
+    );
+
+    expect(await prisma.ticket.count({ where })).toBe(1);
+  });
+
+  it('gives no tickets while the bank has only agreed, then all of them once the money is captured', async () => {
+    const booking = await createBooking();
+    const order = await createOrder(booking.id);
+    const say = async (event: string) => {
+      const signed = signedWebhook(
+        {
+          event,
+          payload: {
+            payment: {
+              entity: {
+                id: `pay_ok_${order.providerOrderId}`,
+                order_id: order.providerOrderId,
+                amount: priceMinor,
+                currency: 'INR',
+              },
+            },
+          },
+        },
+        `phase5-${event}-${booking.id}`,
+      );
+      await request(app.getHttpServer())
+        .post('/api/v1/payments/webhooks/razorpay')
+        .set('Content-Type', 'application/json')
+        .set('X-Razorpay-Signature', signed.signature)
+        .set('X-Razorpay-Event-Id', signed.eventId)
+        .send(signed.raw)
+        .expect(200);
+      return prisma.ticket.count({ where: { bookingId: booking.id } });
+    };
+
+    expect(await say('payment.authorized')).toBe(0);
+    expect(await say('payment.captured')).toBe(1);
+  });
+
+  it('takes the money once when two of the team mark a booking paid together', async () => {
+    const booking = await createBooking();
+    await prisma.booking.update({
+      where: { id: booking.id },
+      data: { tokenHash: `phase5-${booking.id}` },
+    });
+    const payments = app.get(PaymentsService);
+
+    await Promise.all(
+      Array.from({ length: 4 }, () => payments.confirmStaffPaid(booking.id, 'cash')),
+    );
+
+    const where = { bookingId: booking.id };
+    expect(await prisma.payment.count({ where })).toBe(1);
+    expect(await prisma.ticket.count({ where })).toBe(1);
+  });
+
+  it('refuses a second ticket with the same number, and reports a booking with too few', async () => {
+    const booking = await createBooking();
+    await bookings.confirm(booking.id);
+    const { id: _id, tokenHash: _hash, ...ticket } =
+      await prisma.ticket.findFirstOrThrow({ where: { bookingId: booking.id } });
+    await expect(
+      prisma.ticket.create({ data: { ...ticket, tokenHash: `phase5-${booking.id}` } }),
+    ).rejects.toMatchObject({ code: 'P2002' });
+
+    const monitor = app.get(ConsistencyMonitor);
+    await prisma.payment.create({
+      data: {
+        bookingId: booking.id,
+        providerOrderId: `phase5-${booking.id}`,
+        amountMinor: priceMinor,
+        currency: 'INR',
+        status: 'CAPTURED',
+      },
+    });
+    await prisma.booking.update({
+      where: { id: booking.id },
+      data: { confirmedAt: new Date(Date.now() - 120_000) },
+    });
+    const before = await monitor.scan();
+    await prisma.ticket.deleteMany({ where: { bookingId: booking.id } });
+    expect(await monitor.scan()).toBe(before + 1);
   });
 
   it('refunds a capture that arrives after the booking hold expires', async () => {
