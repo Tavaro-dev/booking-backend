@@ -2,7 +2,7 @@ import { PaymentsService } from '../payments/payments.service.js';
 import { StoreService } from './store.service.js';
 
 const id = (n: number) => `01a2a90a-bb78-71cc-a5ec-80f4a9f0d89${n}`;
-const caller = { do: 'paid', id: '', contactName: 'Asha', contactPhone: '98765 43210', contactEmail: 'asha@example.com', slotId: id(1), payHours: 24, collect: true };
+const caller = { do: 'paid', id: '', contactName: 'Asha', contactPhone: '98765 43210', contactEmail: 'asha@example.com', slotId: id(1), payMinutes: 60, collect: true };
 const items = [{ ticketTypeId: id(2), quantity: 2, unitPriceMinor: 50000 }, { ticketTypeId: id(3), quantity: 1, unitPriceMinor: 20000 }];
 const read = (part: object) => (Object.create(StoreService.prototype) as { readListChange: (x: unknown) => Record<string, unknown> }).readListChange({ ...caller, ...part });
 
@@ -21,6 +21,19 @@ describe('a booking taken on the phone', () => {
     expect(() => read({ items: [items[0], items[0]] })).toThrow('twice');
     expect(() => read({ items: [{ ...items[0], quantity: 0 }] })).toThrow('how many');
     expect(() => read({ items: [{ ...items[0], unitPriceMinor: -1 }] })).toThrow('price');
+  });
+});
+
+describe('how long tickets are held for a caller', () => {
+  it('is 10 minutes to 2 hours', () => {
+    for (const payMinutes of [10, 120]) expect(read({ items, payMinutes })).toMatchObject({ payMinutes });
+    for (const payMinutes of [9, 121, 1440, 30.5, 'soon', null]) expect(() => read({ items, payMinutes })).toThrow('10 minutes to 2 hours');
+  });
+
+  it('never goes past 2 hours for an older dashboard, which sends hours', () => {
+    const older = (payHours?: number) => read({ items, payMinutes: undefined, payHours });
+    expect([1, 2, 24, 168].map((h) => older(h).payMinutes)).toEqual([60, 120, 120, 120]);
+    expect(() => older()).toThrow('10 minutes to 2 hours');
   });
 });
 
@@ -66,6 +79,7 @@ describe('holding tickets for a phone booking', () => {
   const add = (part: object, confirmStaffPaid = vi.fn(() => Promise.resolve())) => {
     const createGuestOrder = vi.fn(() => Promise.reject(new Error('Payment provider is unavailable')));
     const updateMany = vi.fn(() => Promise.resolve({ count: 1 }));
+    const sendPayLink = vi.fn((_: { payBy: Date }) => Promise.resolve());
     const tx = {
       $queryRaw: () => Promise.resolve([{ id: id(8), kind: 'paid' }]),
       guestListHold: { count: () => Promise.resolve(0), create: () => Promise.resolve({ id: id(5) }) },
@@ -82,17 +96,25 @@ describe('holding tickets for a phone booking', () => {
       fits: () => Promise.resolve(true),
       customerSite: () => 'https://site.test',
       audit: () => Promise.resolve(),
-      mail: { sendPayLink: () => Promise.resolve() },
+      mail: { sendPayLink },
       payments: { createGuestOrder, confirmStaffPaid },
       prisma: { $transaction: (run: (t: unknown) => unknown) => run(tx), booking: { updateMany } },
     });
-    return { updateMany, run: () => store.changeGuestLists({ id: 'u1' } as never, 'joy', { ...caller, id: id(8), items: [items[0]], ...part }) };
+    return { updateMany, sendPayLink, run: () => store.changeGuestLists({ id: 'u1' } as never, 'joy', { ...caller, id: id(8), items: [items[0]], ...part }) };
   };
 
   it('works while Razorpay is down, as the order opens when they follow the link', async () => {
     const { run, updateMany } = add({ collect: false });
     await expect(run()).resolves.toMatchObject({ id: id(5), payUrl: expect.stringContaining('https://site.test/orders/') as unknown });
     expect(updateMany).not.toHaveBeenCalled();
+  });
+
+  it('asks to be paid within the minutes chosen', async () => {
+    const { run, sendPayLink } = add({ collect: false, payMinutes: 10 });
+    await run();
+    const minutes = (sendPayLink.mock.calls[0][0].payBy.getTime() - Date.now()) / 60_000;
+    expect(minutes).toBeGreaterThan(9.9);
+    expect(minutes).toBeLessThanOrEqual(10);
   });
 
   it('lets the tickets go again when a paid one could not be saved', async () => {
@@ -118,6 +140,30 @@ describe('cancelling an unpaid phone booking', () => {
       },
     });
     await expect(store.changeGuestLists({} as never, 'joy', { do: 'cancel', id: id(5) })).rejects.toThrow('paid');
+  });
+});
+
+describe('a phone booking that changed while the page was open', () => {
+  const act = (what: string, status: string, expiresAt: Date | null = null) => {
+    const store = Object.create(StoreService.prototype) as StoreService;
+    Object.assign(store, {
+      requireOrganizer: () => undefined,
+      requireManagedEvent: () => Promise.resolve({ id: 'e1', status: 'PUBLISHED' }),
+      prisma: { guestListHold: { findFirst: () => Promise.resolve({ id: id(5), payToken: 't', booking: { id: 'b1', status, expiresAt, totalMinor: 100 } }) } },
+    });
+    return store.changeGuestLists({} as never, 'joy', { do: what, id: id(5), paidBy: 'cash' });
+  };
+
+  it.each(['collect', 'link'])('says why it was refused: %s', async (what) => {
+    await expect(act(what, 'RESERVED', new Date(Date.now() - 1000))).rejects.toThrow('The time to pay ran out');
+    await expect(act(what, 'EXPIRED')).rejects.toThrow('The time to pay ran out');
+    await expect(act(what, 'CANCELLED')).rejects.toThrow('This booking was cancelled');
+    await expect(act(what, 'REFUNDED')).rejects.toThrow('This booking was cancelled');
+  });
+
+  it('says it is paid already, rather than sending a link or cancelling it', async () => {
+    await expect(act('link', 'CONFIRMED')).rejects.toThrow('This booking is already paid');
+    await expect(act('cancel', 'CONFIRMED')).rejects.toThrow('This booking is already paid');
   });
 });
 

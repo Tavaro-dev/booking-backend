@@ -2068,7 +2068,7 @@ export class StoreService {
       contactEmail: string;
       slotId: string;
       items: { ticketTypeId: string; quantity: number; unitPriceMinor: number }[];
-      payHours: number;
+      payMinutes: number;
       collect: boolean;
       paidBy: string | null;
     },
@@ -2104,7 +2104,7 @@ export class StoreService {
       throw new BadRequestException('The smallest payment is ₹1, or free.');
     }
     const token = randomBytes(32).toString('base64url');
-    const holdUntil = new Date(Date.now() + change.payHours * 3_600_000);
+    const holdUntil = new Date(Date.now() + change.payMinutes * 60_000);
     const expiresAt = holdUntil.getTime() < slot.startsAt.getTime() ? holdUntil : slot.startsAt;
     if (expiresAt.getTime() <= Date.now()) {
       throw new BadRequestException('Choose a time to pay that is still to come.');
@@ -2185,7 +2185,7 @@ export class StoreService {
           ticketTypeId: items[0].type.id,
           quantity: items.reduce((n, item) => n + item.quantity, 0),
           unitPriceMinor: items[0].unitPriceMinor,
-          payHours: change.payHours,
+          payHours: Math.ceil(change.payMinutes / 60), // whole hours only; the booking's expiresAt is what counts
           payToken: token,
         },
       });
@@ -2245,9 +2245,13 @@ export class StoreService {
       throw new NotFoundException('That no longer exists, or has changed. Please refresh the page.');
     }
     const status = this.paidListStatus(booking);
+    const changed =
+      status === 'paid' ? 'This booking is already paid.'
+      : status === 'late' ? 'The time to pay ran out, so these tickets are back on sale. To book them again, use Add booking.'
+      : 'This booking was cancelled, so nothing more can be done with it.';
     if (change.do === 'link') {
       if (status !== 'unpaid' || !payToken) {
-        throw new BadRequestException('This list is not waiting for a payment.');
+        throw new BadRequestException(changed);
       }
       const payUrl = `${this.customerSite()}/orders/${payToken}`;
       await this.mail.sendPayLink({
@@ -2263,7 +2267,7 @@ export class StoreService {
     if (change.do === 'collect') {
       if (status === 'paid') return { payUrl: '' };
       if (status !== 'unpaid') {
-        throw new BadRequestException('This list can no longer be marked as paid.');
+        throw new BadRequestException(changed);
       }
       await this.payments.confirmStaffPaid(booking.id, change.paidBy);
       await this.audit(user.id, 'list.collect', event.id);
@@ -2271,14 +2275,14 @@ export class StoreService {
     }
     if (change.do === 'tickets') {
       if (status !== 'paid') {
-        throw new BadRequestException('Tickets can be sent after the list is paid.');
+        throw new BadRequestException('Tickets can be sent once the booking is paid.');
       }
       await this.payments.resendGuestTickets(booking.id);
       await this.audit(user.id, 'list.tickets', event.id);
       return { payUrl: '' };
     }
     if (status === 'paid') {
-      throw new BadRequestException('This list is paid, so it stays.');
+      throw new BadRequestException(changed);
     }
     if (status !== 'cancelled') {
       const { count } = await this.prisma.booking.updateMany({
@@ -2286,7 +2290,7 @@ export class StoreService {
         data: { status: 'CANCELLED', cancelledAt: new Date() },
       });
       if (!count) {
-        throw new ConflictException('This was paid just now, so it stays. Please refresh the page.');
+        throw new ConflictException('This was paid just now, so it stays.');
       }
     }
     await this.audit(user.id, 'list.cancel', event.id);
@@ -2809,7 +2813,8 @@ export class StoreService {
     const contactPhone = String(row.contactPhone ?? '').trim();
     const contactEmail = String(row.contactEmail ?? '').trim().toLowerCase();
     const slotId = typeof row.slotId === 'string' ? row.slotId : '';
-    const payHours = Number(row.payHours);
+    // An older dashboard sends hours, up to 7 days.
+    const payMinutes = Number(row.payMinutes ?? Math.min(Number(row.payHours) * 60, 120));
     if (!contactName || contactName.length > 100) {
       throw new BadRequestException('Enter the ticket hold name.');
     }
@@ -2843,8 +2848,8 @@ export class StoreService {
     if (new Set(items.map((item) => item.ticketTypeId)).size < items.length) {
       throw new BadRequestException('The same ticket is there twice.');
     }
-    if (!Number.isInteger(payHours) || payHours < 1 || payHours > 168) {
-      throw new BadRequestException('Pay within must be from 1 to 168 hours.');
+    if (!Number.isInteger(payMinutes) || payMinutes < 10 || payMinutes > 120) {
+      throw new BadRequestException('Hold the tickets for 10 minutes to 2 hours.');
     }
     return {
       do: 'paid' as const,
@@ -2854,7 +2859,7 @@ export class StoreService {
       contactEmail,
       slotId,
       items,
-      payHours,
+      payMinutes,
       collect: row.collect === true,
       paidBy: this.readPaidBy(row.paidBy),
     };
