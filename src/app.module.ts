@@ -5,6 +5,7 @@ import { AllExceptionsFilter } from './common/http/all-exceptions.filter.js';
 import { TransformResponseInterceptor } from './common/http/transform-response.interceptor.js';
 import { validateEnv } from './config/env.validation.js';
 import { AccessModule } from './access/access.module.js';
+import { JobsModule } from './infrastructure/jobs/jobs.module.js';
 import { AuthModule } from './auth/auth.module.js';
 import { BookingsModule } from './bookings/bookings.module.js';
 import { EventsModule } from './events/events.module.js';
@@ -53,6 +54,7 @@ import { StoreModule } from './store/store.module.js';
     MetricsModule,
     StatusModule,
     BookingMailModule,
+    JobsModule,
     AuthModule,
     AccessModule,
     OrganizersModule,

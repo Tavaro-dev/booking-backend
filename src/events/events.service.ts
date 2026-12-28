@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Redis } from 'ioredis';
-import type { EventStatus, Prisma } from '../generated/prisma/client.js';
+import { Prisma, type EventStatus } from '../generated/prisma/client.js';
 import { REDIS } from '../infrastructure/redis/redis.constants.js';
 import { pageParams, pageResult } from '../common/pagination.js';
 import { slugify, withSlugSuffix } from '../common/slug.js';
@@ -45,6 +45,17 @@ const EVENT_INCLUDE = {
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** Not for a link or password only, and past the moment it goes live. */
+const listed = (): Prisma.EventWhereInput[] => [
+  { OR: [{ goesLiveAt: null }, { goesLiveAt: { lte: new Date() } }] },
+  {
+    OR: [
+      { settings: { path: ['access'], equals: 'public' } },
+      { settings: { path: ['access'], equals: Prisma.DbNull } }, // made before events could be hidden
+    ],
+  },
+];
 
 @Injectable()
 export class EventsService {
@@ -125,6 +136,7 @@ export class EventsService {
         ...(UUID_PATTERN.test(idOrSlug)
           ? { id: idOrSlug }
           : { slug: idOrSlug }),
+        AND: listed(),
       },
       include: EVENT_INCLUDE,
     });
@@ -446,6 +458,7 @@ export class EventsService {
     return {
       status: 'PUBLISHED',
       organizer: { status: 'ACTIVE' },
+      AND: listed(),
       ...(query.organizerId ? { organizerId: query.organizerId } : {}),
       ...(query.q
         ? {

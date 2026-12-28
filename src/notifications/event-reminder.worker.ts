@@ -1,49 +1,28 @@
 import {
   Injectable,
-  Logger,
-  type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { JobsService } from '../infrastructure/jobs/jobs.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { NotificationsService } from './notifications.service.js';
 
 @Injectable()
-export class EventReminderWorker implements OnModuleInit, OnModuleDestroy {
-  private readonly logger = new Logger(EventReminderWorker.name);
-  private timer: NodeJS.Timeout | undefined;
+export class EventReminderWorker implements OnModuleInit {
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly notifications: NotificationsService,
     private readonly config: ConfigService,
+    private readonly jobs: JobsService,
   ) {}
 
   onModuleInit(): void {
-    if (
-      this.config.get<string>('NODE_ENV') === 'test' ||
-      this.config.get<string>('WORKERS_ENABLED') === 'false'
-    ) {
-      return;
-    }
-    const interval = this.config.getOrThrow<number>(
-      'EVENT_REMINDER_INTERVAL_MS',
-    );
-    this.timer = setInterval(() => {
-      void this.enqueueDueReminders().catch((error: unknown) => {
-        this.logger.warn(
-          error instanceof Error ? error.message : 'Reminder enqueue failed',
-        );
-      });
-    }, interval);
-    this.timer.unref();
+    const interval = this.config.getOrThrow<number>('EVENT_REMINDER_INTERVAL_MS');
+    this.jobs.every(interval, 'reminders', () => this.enqueueDueReminders());
+    this.jobs.every(interval, 'lost-emails', () => this.notifications.requeueLost());
   }
 
-  onModuleDestroy(): void {
-    if (this.timer) {
-      clearInterval(this.timer);
-    }
-  }
 
   /** One email per booking, the day before its date. Most guests have no account, so this goes by booking. */
   async enqueueDueReminders(): Promise<number> {

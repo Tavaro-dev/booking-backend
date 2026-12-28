@@ -1,7 +1,7 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsEmail, IsString, MaxLength, MinLength } from 'class-validator';
-import { PASSWORD_MIN_LENGTH } from '../auth.constants.js';
+import { IsEmail, IsString, Matches, MaxLength, MinLength } from 'class-validator';
+import { NOT_JUST_SPACES, PASSWORD_MIN_LENGTH } from '../auth.constants.js';
 
 export class RegisterDto {
   @ApiProperty({ example: 'rahul@example.com' })
@@ -14,6 +14,7 @@ export class RegisterDto {
   @ApiProperty({ minLength: PASSWORD_MIN_LENGTH })
   @IsString()
   @MinLength(PASSWORD_MIN_LENGTH)
+  @Matches(NOT_JUST_SPACES, { message: 'Use letters, numbers or signs in your password, not only spaces.' })
   @MaxLength(128)
   password: string;
 

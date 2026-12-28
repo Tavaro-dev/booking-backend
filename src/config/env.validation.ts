@@ -3,6 +3,7 @@ import { plainToInstance, Type } from 'class-transformer';
 import {
   IsIn,
   IsInt,
+  IsNumber,
   IsOptional,
   IsString,
   Matches,
@@ -171,6 +172,26 @@ export class EnvironmentVariables {
 
   @IsIn(['true', 'false'])
   WORKERS_ENABLED: 'true' | 'false';
+
+  /** Staff also need a code from their email to sign in. Off until every team member can read their email. */
+  @IsOptional()
+  @IsIn(['true', 'false'])
+  STAFF_LOGIN_CODE?: 'true' | 'false';
+
+  /** The booking fee guests pay, and the GST on it, in percent. 2 and 18 without these. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  @Max(20)
+  BOOKING_FEE_PERCENT?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  @Max(50)
+  BOOKING_FEE_GST_PERCENT?: number;
 
   @Type(() => Number)
   @IsInt()

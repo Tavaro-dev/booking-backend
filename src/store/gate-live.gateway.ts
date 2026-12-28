@@ -13,7 +13,7 @@ import { TokenService } from '../auth/token.service.js';
 import type { AuthUser } from '../auth/types/auth-user.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { GateLiveService } from './gate-live.service.js';
-import { StoreService } from './store.service.js';
+import { GateService } from './gate.service.js';
 
 type LiveSocket = WebSocket & {
   user?: AuthUser;
@@ -31,7 +31,7 @@ export class GateLiveGateway
 {
   constructor(
     private readonly live: GateLiveService,
-    private readonly store: StoreService,
+    private readonly store: GateService,
     private readonly tokens: TokenService,
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
@@ -99,7 +99,7 @@ export class GateLiveGateway
       client.close(4400, 'Send a date to watch');
       return;
     }
-    const [slot] = await this.store.listGateSlots(client.user, slotId);
+    const [slot] = await this.store.listGateSlots(client.user, slotId).catch(() => []);
     if (!slot) {
       client.close(4404, 'That date is not open');
       return;

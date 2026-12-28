@@ -30,20 +30,20 @@ Docker is optional. A `Dockerfile` is included. This workstation uses Homebrew P
 
 - PostgreSQL remains the source of truth for inventory, bookings, and payments.
 - Redis holds rate-limit counters, catalog cache, availability cache, dashboard cache, and the BullMQ queue.
-- Run `WORKERS_ENABLED=true` on one replica (or a dedicated worker process) so booking expiry and event reminders are not duplicated.
-- Extra API replicas should set `WORKERS_ENABLED=false`.
+- Background jobs (`src/infrastructure/jobs`) run on one replica at a time through Redis, and a round never starts while the last one is going, so `WORKERS_ENABLED=true` is safe everywhere.
+- To keep them out of the processes that answer guests, start one more process with `WORKERS_ENABLED=true` and set `WORKERS_ENABLED=false` on the others.
 - `DATABASE_POOL_MAX` defaults to 10 per process. Total connections ≈ replicas × pool size, and must stay under the database `max_connections`.
 
 ## Security controls
 
 - Helmet security headers. Swagger CSP is disabled outside production.
 - Explicit CORS origins.
-- Global JWT and role guards. Public routes are marked `@Public()`.
+- Global JWT and role guards. An admin can switch off cancelling, refunds and downloads for one organizer. With `STAFF_LOGIN_CODE=true` staff also need a code from their email. Public routes are marked `@Public()`.
 - Redis-backed rate limits: default 120 requests/minute, login/register/reset 5/minute, booking create 20/minute, payment verify 30/minute, ticket verify and check-in scan 60/minute.
 - Razorpay webhooks skip throttling and verify HMAC over the raw body.
 - Passwords use Argon2id. Refresh tokens are stored as SHA-256 hashes.
 - Ticket QR tokens are stored as SHA-256 hashes and AES-GCM ciphertext.
-- Request bodies are validated with a whitelist `ValidationPipe`. Cover images are URLs; files are not stored in PostgreSQL.
+- Request bodies are validated with a whitelist `ValidationPipe`. Event photos are stored in PostgreSQL (5 MB each at most).
 - SQL goes through Prisma or parameterized `$queryRaw`. Inventory reservation uses `SELECT … FOR UPDATE`.
 
 ## Observability
@@ -57,6 +57,8 @@ Docker is optional. A `Dockerfile` is included. This workstation uses Homebrew P
 | Metrics | `GET /metrics` (Prometheus text) |
 | Failed jobs | `GET /api/v1/admin/jobs/failed` |
 | Payment failure alert | log field `alert=payment_failure` |
+| Money that doesn't match a booking | log fields `alert=payment_mismatch` and `alert=payment_unknown_order`; also `payment.mismatch` in the audit log |
+| Refund Razorpay didn't take | log field `alert=refund_failed` |
 | Booking inconsistency alert | log field `alert=booking_inconsistency` |
 | Audit log | `audit_logs` for admin actions, payment capture, and refunds |
 
@@ -69,13 +71,33 @@ npm run backup
 npm run restore:check
 ```
 
-`scripts/backup.sh` writes a custom-format `pg_dump` under `backups/`. `scripts/restore-check.sh` restores that dump into `booking_restore_check`, compares row counts, then drops the scratch database. It never restores over the live `booking` database.
+`scripts/backup.sh` writes an encrypted `pg_dump`, deletes backups older than `BACKUP_KEEP_DAYS` once the new one worked, and with `BACKUP_REMOTE` copies it to any storage [rclone](https://rclone.org) knows. `scripts/restore-check.sh` restores the newest one into `booking_restore_check`, looks at the row counts, then drops that database again. It never touches the live one.
 
-Schedule dumps with the platform cron or `pg_dump` equivalent. Keep Redis AOF if you need queue durability; booking state is recovered from PostgreSQL.
+Nothing runs them by itself. On a machine that reaches the database and has the PostgreSQL client, Node and rclone, put this in `crontab -e`. It backs up every night at 02:30 and proves on Sundays that the backup opens:
+
+```cron
+30 2 * * * cd /srv/booking-backend && set -a && . /etc/tavaro-backup.env && set +a && bash scripts/backup.sh >> /var/log/tavaro-backup.log 2>&1
+30 4 * * 0 cd /srv/booking-backend && set -a && . /etc/tavaro-backup.env && set +a && bash scripts/restore-check.sh >> /var/log/tavaro-backup.log 2>&1
+```
+
+`/etc/tavaro-backup.env` (readable by that user only) holds `NODE_ENV=production`, `DATABASE_URL`, `BACKUP_PASSPHRASE` and `BACKUP_REMOTE`. On Coolify, the database's own scheduled backups to S3 do the same job, without this script's encryption.
+
+To restore for real, open the file and load it into an empty database:
+
+```bash
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BACKUP_PASSPHRASE -in booking-….dump.enc -out booking.dump
+pg_restore --exit-on-error --no-owner --no-acl --dbname="$NEW_DATABASE_URL" booking.dump
+```
+
+Keep Redis AOF if you need queue durability; booking state is recovered from PostgreSQL.
 
 ## Dependency audit
 
-`npm audit --omit=dev` currently reports high findings in Prisma CLI transitive packages (`effect`, `mysql2`). The suggested force fix downgrades Prisma to 6 and is not applied. Track Prisma 7 patch releases instead.
+`npm audit --omit=dev` is clean. `overrides` in `package.json` lifts two packages of the Prisma CLI (`effect`, `mysql2`) to fixed versions; remove it once Prisma asks for those itself.
+
+## What is kept, and for how long
+
+An hourly job deletes ended sign-ins after 30 days, used or expired codes after 7, Razorpay's messages after 90, the addresses of people who held tickets after 2, and photos no event uses after 1. Bookings stay. An admin can remove one guest's details from their customer page: the amounts stay for the accounts.
 
 ## Load testing
 
@@ -94,7 +116,7 @@ Production keeps the lower throttle values. See [load-test.md](load-test.md) for
 
 - Single-region PostgreSQL and Redis. Failover is an infrastructure concern.
 - Catalog cache can lag inventory by up to `EVENT_CACHE_TTL_SECONDS` (default 15). Availability has its own cache; booking still locks rows in PostgreSQL.
-- Rate-limit storage fails open if Redis is down, so a Redis outage weakens brute-force protection while `/ready` fails.
+- While Redis is down each process counts rate limits by itself, so with several replicas the limits are that many times higher.
 - Mock payments must never be enabled in production.
 - In-process metrics counters reset on restart. Scrape all replicas.
 - Measured capacity is from one local process, not a production cluster.

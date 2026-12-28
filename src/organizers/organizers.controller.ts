@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../auth/decorators/current-user.decorator.js';
+import { Roles } from '../auth/decorators/roles.decorator.js';
 import type { AuthUser } from '../auth/types/auth-user.js';
 import { AssignPermissionsDto } from './dto/assign-permissions.dto.js';
 import { CreateOrganizerDto } from './dto/create-organizer.dto.js';
@@ -27,8 +28,10 @@ import { OrganizersService } from './organizers.service.js';
 export class OrganizersController {
   constructor(private readonly organizers: OrganizersService) {}
 
+  // Its owner becomes an ORGANIZER everywhere, also at the organizer they only scan tickets for.
   @Post()
-  @ApiOperation({ summary: 'Create an organizer profile' })
+  @Roles('ADMIN', 'SUPER_ADMIN')
+  @ApiOperation({ summary: 'Create an organizer profile (admins only)' })
   create(@CurrentUser() user: AuthUser, @Body() dto: CreateOrganizerDto) {
     return this.organizers.create(user, dto);
   }

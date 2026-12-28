@@ -17,6 +17,8 @@ import {
   MinLength,
   ValidateNested,
 } from 'class-validator';
+import { Trim } from '../../common/trim.js';
+import { PHONE } from '../checks.js';
 
 export class GuestOrderItemDto {
   @ApiProperty()
@@ -75,6 +77,7 @@ export class GuestAnswerDto {
   n: number;
 
   @ApiProperty()
+  @Trim()
   @IsString()
   @MaxLength(1000)
   value: string;
@@ -82,43 +85,57 @@ export class GuestAnswerDto {
 
 export class GuestBuyerDto {
   @ApiProperty()
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(100)
   name: string;
 
   @ApiProperty()
+  @Trim()
   @IsEmail()
   @MaxLength(100)
   email: string;
 
   @ApiProperty()
+  @Trim()
   @IsString()
   @MaxLength(50)
+  @Matches(PHONE, { message: 'Please enter a valid phone number' })
   phone: string;
 
   @ApiProperty()
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(300)
   address: string;
 
   @ApiProperty()
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(100)
   city: string;
 
   @ApiProperty()
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(100)
   state: string;
 
   @ApiProperty()
+  @Trim()
   @IsString()
   @Matches(/^[1-9][0-9]{5}$/)
   postal: string;
+
+  /** They ticked the box for news and offers. Left out: they weren't asked. */
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  news?: boolean;
 }
 
 export class GuestOrderDto {
@@ -186,6 +203,15 @@ export class GuestAnswersDto {
   @ValidateNested({ each: true })
   @Type(() => GuestAnswerDto)
   answers: GuestAnswerDto[];
+}
+
+export class GuestRefundDto {
+  /** Why, in their own words. */
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  note: string = '';
 }
 
 export class EventPasswordDto {

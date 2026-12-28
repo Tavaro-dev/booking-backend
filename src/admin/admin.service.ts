@@ -13,6 +13,7 @@ import { dateRange } from '../common/date-range.js';
 import { pageParams, pageResult } from '../common/pagination.js';
 import type { PaginationQueryDto } from '../common/dto/pagination-query.dto.js';
 import { REDIS } from '../infrastructure/redis/redis.constants.js';
+import { StoreService } from '../store/store.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { settlementTotals } from '../settlements/settlement-math.js';
 import type { AdminBookingQueryDto } from './dto/admin-booking-query.dto.js';
@@ -32,6 +33,7 @@ export class AdminService {
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     @Inject(REDIS) private readonly redis: Redis,
+    private readonly store: StoreService,
   ) {}
 
   async dashboard() {
@@ -290,27 +292,9 @@ export class AdminService {
     if (event.status === 'CANCELLED' || event.status === 'COMPLETED') {
       throw new BadRequestException('Event cannot be cancelled');
     }
-    const updated = await this.prisma.$transaction(async (tx) => {
-      const event = await tx.event.update({
-        where: { id: eventId },
-        data: { status: 'CANCELLED' },
-        select: {
-          id: true,
-          organizerId: true,
-          title: true,
-          status: true,
-        },
-      });
-      await tx.booking.updateMany({
-        where: { eventId, status: 'CONFIRMED' },
-        data: { status: 'REFUND_DUE' },
-      });
-      await tx.ticket.updateMany({
-        where: { eventId, status: { in: ['VALID', 'CHECKED_IN'] } },
-        data: { status: 'CANCELLED' },
-      });
-      return event;
-    });
+    // The same as when the team cancels it: free bookings end, holds end, and everyone is told.
+    await this.store.callOff(eventId);
+    const updated = { id: event.id, organizerId: event.organizerId, title: event.title, status: 'CANCELLED' as const };
     await this.audit(actor.id, 'admin.event.cancel', 'event', eventId);
     await this.invalidateDashboard();
     await this.bumpCatalogVersion();

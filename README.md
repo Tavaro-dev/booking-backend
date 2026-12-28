@@ -88,12 +88,12 @@ The process listens on `PORT` (default `3000`). Local Tavaro ports: booking-back
 | `POST /api/v1/auth/logout` | Revoke the current session. |
 | `GET /api/v1/auth/me` | Current user. Requires a bearer token. |
 | `GET /api/v1/access/*` | Role and organizer isolation probes. |
-| `POST /api/v1/organizers` | Create an organizer profile. |
+| `POST /api/v1/organizers` | Create an organizer profile (admins only). |
 | `GET /api/v1/events` | Search published events. |
 | `GET /api/v1/events/:idOrSlug` | Published event detail. |
 | `POST /api/v1/organizers/:organizerId/events` | Create a draft event. |
 | `GET /api/v1/events/:eventId/availability` | Ticket availability for a published event. |
-| `POST /api/v1/bookings` | Reserve tickets. Requires `Idempotency-Key`. |
+| `POST /api/v1/bookings` | Reserve tickets for an event without dates (the store sells the rest). Requires `Idempotency-Key`. |
 | `POST /api/v1/bookings/:bookingId/payments` | Create a payment order for a booking. |
 | `POST /api/v1/payments/verify` | Verify a checkout signature and capture payment. |
 | `POST /api/v1/payments/webhooks/razorpay` | Razorpay webhook receiver. |
@@ -136,6 +136,20 @@ npm run backup
 npm run restore:check
 npm run load:k6
 ```
+
+### Regression tests
+
+`npm run test:regression` runs every feature through the real API and a real Postgres. Redis and the job queue are kept in memory, so it needs only a throwaway database, migrated and seeded:
+
+```bash
+export DATABASE_URL=postgresql://booking:booking@localhost:5432/booking_test E2E_DATABASE_URL=postgresql://booking:booking@localhost:5432/booking_test
+npx prisma migrate deploy && npm run prisma:seed
+npm run test:regression
+```
+
+`npm run test:e2e` runs the same tests with a real Redis. `npm run test:backup` checks the backup scripts.
+
+GitHub runs all of it on every push: `.github/workflows/test.yml`.
 
 ## Environments
 

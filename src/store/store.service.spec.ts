@@ -94,9 +94,12 @@ describe('updateTicket', () => {
       prisma: {
         ticketInventory: { findUnique: () => Promise.resolve(null) },
         ticketType: {
-          findFirst: () => Promise.resolve({ id: 't1', rules: { key: saved } }),
+          findFirst: () => Promise.resolve({ id: 't1', eventId: 'e1', rules: { key: saved }, event: { ticketTypes: [] } }),
+          findUniqueOrThrow: () => Promise.resolve({ priceMinor: 0, rules: {} }),
           update: ({ data }: { data: { rules: { key: string } } }) => Promise.resolve((key = data.rules.key)),
         },
+        $queryRaw: () => Promise.resolve([]),
+        $transaction(work: (tx: unknown) => Promise<unknown>) { return work(this); },
       },
     });
     await store.updateTicket({} as never, 't1', { name: 'A', price: 0, admits: 1, rules: { key: 't1' } });
@@ -135,10 +138,16 @@ describe('listAllBookings', () => {
     Object.assign(store, {
       organizerIdFor: () => Promise.resolve('o1'),
       requireOrganizer: () => undefined,
+      requirePower: () => Promise.resolve(),
       prisma: { booking: { findMany: (query: { where: unknown }) => { asked.push(query.where); return Promise.resolve([row]); } }, $queryRaw: () => Promise.resolve([]) },
     });
     const [booking] = await store.listAllBookings({} as never);
-    expect(asked).toEqual([{ event: { organizerId: 'o1' }, status: { in: ['CONFIRMED', 'REFUND_DUE', 'REFUNDED'] } }]);
+    expect(asked).toEqual([
+      {
+        event: { organizerId: 'o1' },
+        OR: [{ status: { in: ['CONFIRMED', 'REFUND_DUE', 'REFUNDED'] } }, { status: 'CANCELLED', confirmedAt: { not: null } }],
+      },
+    ]);
     expect(booking).toMatchObject({ id: 'b1', event: 'Joy', eventId: 'joy', ticketsUnsent: false });
   });
 });
@@ -156,6 +165,7 @@ describe('customer notes', () => {
         customerNote: {
           upsert: (q: { create: unknown }) => { did.push(q.create); return Promise.resolve(); },
           deleteMany: (q: { where: unknown }) => { did.push({ gone: q.where }); return Promise.resolve(); },
+          updateMany: () => Promise.resolve(),
         },
       },
     });
@@ -180,7 +190,7 @@ describe('customer notes', () => {
   it('is removed when emptied, and refused for a booking of someone else', async () => {
     const { did, save } = setup({ id, buyerEmail: 'a@x.in', buyerPhone: '' });
     await save('  ');
-    expect(did[1]).toEqual({ gone: { organizerId: 'o1', customer: 'a@x.in' } });
+    expect(did[1]).toEqual({ gone: { organizerId: 'o1', customer: 'a@x.in', labels: { isEmpty: true } } });
     await expect(setup(null).save('a')).rejects.toThrow('Customer not found');
   });
 });

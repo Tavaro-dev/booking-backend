@@ -19,7 +19,7 @@ import { NotificationsService } from '../notifications/notifications.service.js'
 import type { AuthUser } from '../auth/types/auth-user.js';
 import { bookingFingerprint, priceLines } from './booking-pricing.js';
 import type { CreateBookingDto } from './dto/create-booking.dto.js';
-import { parseRules } from '../store/offer.js';
+import { fits, usageOf } from '../store/capacity.js';
 
 const HOLD_STATUSES: BookingStatus[] = [
   'PENDING',
@@ -223,13 +223,31 @@ export class BookingsService {
     }
 
     const result = await this.prisma.$transaction(async (tx) => {
+      // Date, event, booking: the order everything else locks them in. With the event held, a payment
+      // lands either before it is cancelled or after, never in between.
+      if (booking.slotId && booking.expiresAt && booking.expiresAt.getTime() <= Date.now()) {
+        await tx.$queryRaw`SELECT id FROM event_slots WHERE id = ${booking.slotId}::uuid FOR UPDATE`;
+      }
+      await tx.$queryRaw`SELECT id FROM events WHERE id = ${booking.eventId}::uuid FOR SHARE`;
       await this.lockBooking(tx, booking.id);
       const current = await tx.booking.findUniqueOrThrow({
         where: { id: booking.id },
-        include: { reservations: true },
+        include: { reservations: true, event: { select: { status: true } } },
       });
       if (current.status === 'CONFIRMED') {
         return 'already_confirmed' as const;
+      }
+      if (current.event.status === 'CANCELLED' && HOLD_STATUSES.includes(current.status)) {
+        await this.releaseHeldInventory(tx, current.reservations, 'RELEASED');
+        await this.coupons.releaseForBooking(tx, current.id);
+        await tx.booking.update({
+          where: { id: current.id },
+          data:
+            current.slotId && current.totalMinor > 0
+              ? { status: 'REFUND_DUE' }
+              : { status: 'CANCELLED', cancelledAt: new Date() },
+        });
+        return 'unpayable' as const;
       }
       if (current.expiresAt && current.expiresAt.getTime() <= Date.now()) {
         // A guest who paid just after their time ran out still gets their tickets if there's room.
@@ -332,14 +350,8 @@ export class BookingsService {
       const current = await tx.booking.findUnique({
         where: { id: bookingId },
       });
-      if (
-        !current ||
-        current.status === 'CONFIRMED' ||
-        current.status === 'REFUNDED' ||
-        current.status === 'CANCELLED' ||
-        current.status === 'EXPIRED'
-      ) {
-        return;
+      if (!current || !HOLD_STATUSES.includes(current.status)) {
+        return; // settled already
       }
       await tx.booking.update({
         where: { id: bookingId },
@@ -419,7 +431,11 @@ export class BookingsService {
     const merged = this.mergeItems(dto.items);
     const event = await this.prisma.event.findUnique({
       where: { id: dto.eventId },
-      include: { ticketTypes: true, organizer: { select: { status: true } } },
+      include: {
+        ticketTypes: true,
+        organizer: { select: { status: true } },
+        _count: { select: { slots: true } },
+      },
     });
     if (
       !event ||
@@ -427,6 +443,10 @@ export class BookingsService {
       event.organizer.status !== 'ACTIVE'
     ) {
       throw new NotFoundException('Event not found');
+    }
+    // An event with dates is sold by the store, which checks its password, hidden tickets and places. This doesn't.
+    if (event._count.slots > 0) {
+      throw new BadRequestException('Please book this event on the Tavaro website');
     }
 
     const now = new Date();
@@ -628,101 +648,16 @@ export class BookingsService {
     if (!slot || slot.event.status === 'CANCELLED' || slot.startsAt.getTime() <= Date.now()) {
       return false;
     }
-    const items = await tx.bookingItem.findMany({ where: { bookingId } });
-    const live = await tx.booking.findMany({
-      where: {
-        slotId,
-        id: { not: bookingId },
-        OR: [
-          { status: 'CONFIRMED' },
-          {
-            status: { in: HOLD_STATUSES },
-            expiresAt: { gt: new Date() },
-          },
-        ],
-      },
-      include: { items: true },
-    });
-    const usedPeople = live.reduce(
-      (sum, row) =>
-        sum +
-        row.items.reduce((n, item) => n + item.quantity * item.admits, 0),
-      0,
+    const booking = await tx.booking.findUniqueOrThrow({ where: { id: bookingId }, select: { extras: true, items: true } });
+    const settings = slot.event.settings as { addons?: { id: string; quantity: number }[] } | null;
+    return fits(
+      (await usageOf(tx, [slotId], bookingId))(slotId),
+      slot.capacity,
+      slot.event.ticketTypes,
+      booking.items.map((item) => ({ id: item.ticketTypeId, count: item.quantity, admits: item.admits })),
+      Array.isArray(booking.extras) ? (booking.extras as { id: string; count: number }[]) : [],
+      settings?.addons ?? [],
     );
-    const needPeople = items.reduce(
-      (sum, item) => sum + item.quantity * item.admits,
-      0,
-    );
-    if (usedPeople + needPeople > slot.capacity) {
-      return false;
-    }
-    for (const item of items) {
-      const type = await tx.ticketType.findUnique({
-        where: { id: item.ticketTypeId },
-      });
-      if (type?.quantity == null) {
-        continue;
-      }
-      const used = live.reduce(
-        (sum, row) =>
-          sum +
-          row.items
-            .filter((line) => line.ticketTypeId === item.ticketTypeId)
-            .reduce((n, line) => n + line.quantity, 0),
-        0,
-      );
-      if (used + item.quantity > type.quantity) {
-        return false;
-      }
-    }
-    const rules = new Map(slot.event.ticketTypes.map((type) => [type.id, parseRules(type.rules)]));
-    const inSection = (rows: typeof items, section: string) =>
-      rows
-        .filter((row) => rules.get(row.ticketTypeId)?.section === section)
-        .reduce((n, row) => n + row.quantity * row.admits, 0);
-    const sold = live.flatMap((row) => row.items);
-    for (const item of items) {
-      const { section = '', places = null } = rules.get(item.ticketTypeId) ?? {};
-      if (
-        section &&
-        places !== null &&
-        inSection(sold, section) + inSection(items, section) > places
-      ) {
-        return false;
-      }
-    }
-    const current = await tx.booking.findUnique({
-      where: { id: bookingId },
-      select: { extras: true },
-    });
-    const extras = Array.isArray(current?.extras) ? current.extras : [];
-    const settings =
-      slot.event.settings && typeof slot.event.settings === 'object'
-        ? (slot.event.settings as { addons?: { id: string; quantity: number }[] })
-        : {};
-    const usedExtras: Record<string, number> = {};
-    for (const booking of live) {
-      const list = Array.isArray(booking.extras) ? booking.extras : [];
-      for (const extra of list) {
-        if (extra && typeof extra === 'object' && 'id' in extra && 'count' in extra) {
-          const id = String((extra as { id: unknown }).id);
-          const count = Number((extra as { count: unknown }).count);
-          usedExtras[id] = (usedExtras[id] ?? 0) + count;
-        }
-      }
-    }
-    for (const extra of extras) {
-      if (!extra || typeof extra !== 'object' || !('id' in extra) || !('count' in extra)) {
-        continue;
-      }
-      const id = String((extra as { id: unknown }).id);
-      const count = Number((extra as { count: unknown }).count);
-      const addon = settings.addons?.find((row) => row.id === id);
-      if (addon && (usedExtras[id] ?? 0) + count > addon.quantity) {
-        return false;
-      }
-    }
-    return true;
   }
 
   private async lockBooking(

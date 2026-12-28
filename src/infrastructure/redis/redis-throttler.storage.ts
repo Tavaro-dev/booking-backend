@@ -18,6 +18,8 @@ return {hits, ttl}
 `;
 
 export class RedisThrottlerStorage implements ThrottlerStorage {
+  private readonly here = new Map<string, { hits: number; until: number }>();
+
   constructor(
     private readonly redis: Redis,
     private readonly prefix: string,
@@ -64,13 +66,24 @@ export class RedisThrottlerStorage implements ThrottlerStorage {
           : 0,
       };
     } catch {
-      // Fail open so a Redis outage does not take down login or booking.
-      return {
-        totalHits: 1,
-        timeToExpire: Math.ceil(ttl / 1000),
-        isBlocked: false,
-        timeToBlockExpire: 0,
-      };
+      return this.countHere(redisKey, ttl, limit);
     }
+  }
+
+  /** Without Redis each server counts for itself: login and booking keep working, and so do their limits. */
+  private countHere(key: string, ttl: number, limit: number): ThrottlerStorageRecord {
+    const now = Date.now();
+    if (this.here.size > 10_000) {
+      for (const [old, { until }] of this.here) if (until <= now) this.here.delete(old);
+    }
+    let row = this.here.get(key);
+    if (!row || row.until <= now) {
+      row = { hits: 0, until: now + ttl };
+      this.here.set(key, row);
+    }
+    row.hits += 1;
+    const seconds = Math.ceil((row.until - now) / 1000);
+    const isBlocked = row.hits > limit;
+    return { totalHits: row.hits, timeToExpire: seconds, isBlocked, timeToBlockExpire: isBlocked ? seconds : 0 };
   }
 }

@@ -12,6 +12,7 @@
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "start": "nest start",
     "start:dev": "nest start --watch",
+    "start:local": "nest start --watch --exec \"node --experimental-transform-types --disable-warning=ExperimentalWarning --import ./scripts/memory.mjs\"",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
     "start:release": "prisma migrate deploy && node dist/cli/bootstrap.js && node dist/main.js",
@@ -28,7 +29,9 @@
     "test:cov": "vitest run --coverage",
     "test:debug": "vitest --inspect-brk --no-file-parallelism",
     "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
+    "test:regression": "vitest run --config ./vitest.config.regression.ts",
     "backup": "bash scripts/backup.sh",
+    "test:backup": "bash scripts/backup-test.sh",
     "restore:check": "bash scripts/restore-check.sh",
     "load:k6": "bash scripts/run-load.sh"
   },
@@ -86,5 +89,9 @@
     "typescript": "^6.0.2",
     "vite": "^8.0.0",
     "vitest": "^4.1.2"
+  },
+  "overrides": {
+    "effect": "^3.22.1",
+    "mysql2": "^3.24.7"
   }
 }

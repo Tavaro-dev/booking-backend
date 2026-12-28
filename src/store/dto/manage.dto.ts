@@ -17,21 +17,32 @@ import {
   MinLength,
   ValidateNested,
 } from 'class-validator';
+import { POWERS, type Power } from '../access.js';
+import { Trim } from '../../common/trim.js';
 
 export class ManageEventDto {
+  @ApiProperty({ required: false, description: 'The event as it was when the form was opened' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  version?: string;
+
   @ApiProperty()
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(120)
   title: string;
 
   @ApiProperty()
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(60)
   category: string;
 
   @ApiProperty()
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(120)
@@ -44,18 +55,21 @@ export class ManageEventDto {
   duration?: string;
 
   @ApiProperty()
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(300)
   description: string;
 
   @ApiProperty()
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(5000)
   about: string;
 
   @ApiProperty()
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(200)
@@ -86,6 +100,7 @@ export class ManageCapacityDto {
 
 export class ManageTicketDto {
   @ApiProperty()
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(80)
@@ -115,6 +130,7 @@ export class ManageTicketDto {
   @Type(() => Number)
   @IsInt()
   @Min(0)
+  @Max(100_000)
   quantity?: number | null;
 
   @ApiPropertyOptional()
@@ -201,6 +217,7 @@ export class ManageFormDto {
 
 export class StaffCreateDto {
   @ApiProperty()
+  @Trim()
   @IsString()
   @MinLength(1)
   @MaxLength(100)
@@ -213,6 +230,13 @@ export class StaffCreateDto {
   @ApiProperty({ enum: ['admin', 'organizer', 'gate'] })
   @IsIn(['admin', 'organizer', 'gate'])
   role: 'admin' | 'organizer' | 'gate';
+}
+
+export class StaffPowersDto {
+  @ApiProperty({ enum: Object.keys(POWERS), isArray: true })
+  @IsArray()
+  @IsIn(Object.keys(POWERS), { each: true })
+  blocked: Power[];
 }
 
 export class StaffActiveDto {

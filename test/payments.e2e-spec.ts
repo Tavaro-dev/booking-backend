@@ -28,6 +28,7 @@ describe('Payments (e2e)', () => {
   let bookings: BookingsService;
   let customerToken: string;
   let eventId: string;
+  let datedEventId: string;
   let ticketTypeId: string;
   let priceMinor: number;
 
@@ -72,6 +73,8 @@ describe('Payments (e2e)', () => {
       },
     });
     eventId = event.id;
+    const { id: _, settings: __, ...copy } = event;
+    datedEventId = (await prisma.event.create({ data: { ...copy, slug: `${event.slug}-dated` } })).id;
     const ticketType = await prisma.ticketType.create({
       data: {
         eventId,
@@ -117,7 +120,7 @@ describe('Payments (e2e)', () => {
         where: { ticketType: { eventId } },
       });
       await prisma.ticketType.deleteMany({ where: { eventId } });
-      await prisma.event.deleteMany({ where: { id: eventId } });
+      await prisma.event.deleteMany({ where: { id: { in: [eventId, datedEventId] } } });
     }
     await prisma.paymentWebhookEvent.deleteMany({
       where: { providerEventId: { startsWith: 'phase5-' } },
@@ -126,6 +129,8 @@ describe('Payments (e2e)', () => {
   });
 
   async function createBooking() {
+    // Bookings like these are only made for events without dates, so the dates of earlier tests move away.
+    await prisma.eventSlot.updateMany({ where: { eventId }, data: { eventId: datedEventId } });
     const created = await request(app.getHttpServer())
       .post('/api/v1/bookings')
       .set('Authorization', `Bearer ${customerToken}`)
@@ -400,7 +405,7 @@ describe('Payments (e2e)', () => {
 
   it('refunds a late guest when it is full, and never books them after that', async () => {
     const late = await lateGuest({ capacity: 0 });
-    const refunded = { status: 'REFUND_DUE', tickets: 0, refunds: 1 };
+    const refunded = { status: 'REFUNDED', tickets: 0, refunds: 1 };
     expect(await late.paid('one')).toEqual(refunded);
     await prisma.eventSlot.update({ where: { id: late.slotId }, data: { capacity: 5 } });
     expect(await late.paid('two')).toEqual(refunded);
@@ -414,12 +419,12 @@ describe('Payments (e2e)', () => {
 
   it('refunds a late guest once the event has started', async () => {
     const late = await lateGuest({ startsAt: new Date(Date.now() - 1000) });
-    expect(await late.paid('one')).toEqual({ status: 'REFUND_DUE', tickets: 0, refunds: 1 });
+    expect(await late.paid('one')).toEqual({ status: 'REFUNDED', tickets: 0, refunds: 1 });
   });
 
   it('refunds a late guest when their section is full', async () => {
-    const late = await lateGuest({ capacity: 5 });
     const other = await createBooking();
+    const late = await lateGuest({ capacity: 5 });
     await prisma.booking.update({
       where: { id: other.id },
       data: { slotId: late.slotId, status: 'CONFIRMED' },
@@ -428,7 +433,7 @@ describe('Payments (e2e)', () => {
     await prisma.ticketType.update({ where, data: { rules: { section: 'Lawn', places: 1 } } });
     const got = await late.paid('one');
     await prisma.ticketType.update({ where, data: { rules: {} } });
-    expect(got).toEqual({ status: 'REFUND_DUE', tickets: 0, refunds: 1 });
+    expect(got).toEqual({ status: 'REFUNDED', tickets: 0, refunds: 1 });
   });
 
   it('makes each ticket once when two payment messages are handled together', async () => {

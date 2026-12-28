@@ -13,8 +13,8 @@ export default defineConfig({
     hookTimeout: 30000,
     env: {
       NODE_ENV: 'test',
-      DATABASE_URL: 'postgresql://booking:booking@localhost:5432/booking',
-      REDIS_URL: 'redis://localhost:6379',
+      DATABASE_URL: process.env.E2E_DATABASE_URL ?? 'postgresql://booking:booking@localhost:5432/booking',
+      REDIS_URL: process.env.E2E_REDIS_URL ?? 'redis://localhost:6379',
       CORS_ORIGINS: 'http://localhost:3001',
       SWAGGER_ENABLED: 'true',
       AUTH_THROTTLE_LIMIT: '100',

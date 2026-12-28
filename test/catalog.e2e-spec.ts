@@ -77,12 +77,17 @@ describe('Organizer and event catalog (e2e)', () => {
 
     const other = await registerVerifyLogin('other-org');
     otherOrganizerToken = other.token;
-    const created = await request(app.getHttpServer())
-      .post('/api/v1/organizers')
-      .set('Authorization', `Bearer ${otherOrganizerToken}`)
-      .send({ name: 'Phase3 Other Org', description: 'Isolation fixture' })
-      .expect(201);
-    otherOrganizerId = created.body.data.id as string;
+    const { id: ownerUserId } = await prisma.user.findUniqueOrThrow({ where: { email: other.email } });
+    const created = await prisma.organizer.create({
+      data: {
+        ownerUserId,
+        name: 'Phase3 Other Org',
+        slug: `phase3-other-${Date.now()}`,
+        status: 'ACTIVE',
+        members: { create: { userId: ownerUserId, role: 'OWNER', status: 'ACTIVE' } },
+      },
+    });
+    otherOrganizerId = created.id;
     createdOrganizerIds.push(otherOrganizerId);
   });
 

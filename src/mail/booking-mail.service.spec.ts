@@ -79,6 +79,7 @@ describe('BookingMailService', () => {
   it('sends a payment failure email with the provider reason', async () => {
     prisma.booking.findUnique.mockResolvedValue(
       sampleBooking({
+        status: 'PAYMENT_FAILED',
         payments: [
           {
             id: 'pay-1',
@@ -104,6 +105,19 @@ describe('BookingMailService', () => {
     expect(sent.html).toContain('Card declined');
   });
 
+  it('says nothing about a failed try once the booking is paid or closed', async () => {
+    for (const status of ['CONFIRMED', 'REFUND_DUE', 'REFUNDED', 'CANCELLED']) {
+      prisma.booking.findUnique.mockResolvedValue(sampleBooking({ status }));
+      await mail.deliver({
+        id: `note-${status}`,
+        type: 'payment.failed',
+        payload: { bookingId: 'booking-1', paymentId: 'pay-1', to: 'ada@example.com' },
+        user: null,
+      });
+    }
+    mailbox.assertNotSent();
+  });
+
   it('sends ticket details with an inline QR image', async () => {
     prisma.booking.findUnique.mockResolvedValue(sampleBooking());
 
@@ -121,6 +135,28 @@ describe('BookingMailService', () => {
     expect(sent.attachment('ticket-1.png').contentType).toBe('image/png');
     expect(sent.html).toContain('cid:logo@tavaro.mail');
     expect(sent.attachment('tavaro.png').contentType).toBe('image/png');
+  });
+
+  it('links the tickets to the booking page, and says until when an event over several days is on', async () => {
+    const sample = sampleBooking();
+    const token = 'guest-link-token';
+    prisma.booking.findUnique.mockResolvedValue({ ...sample, tokenCiphertext: encryptTicketToken(token, SECRET), event: { ...sample.event, startsAt: new Date('2027-02-13T04:30:00Z'), duration: '3 days' } });
+    await mail.deliver({ id: 'note-link', type: 'tickets.delivered', payload: { bookingId: 'booking-1', to: 'ada@example.com' }, user: null });
+    const { html } = mailbox.assertSent({ to: 'ada@example.com' });
+    expect(html).toContain(`http://localhost:3001/orders/${token}`);
+    expect(html).toContain('until 15 February 2027');
+  });
+
+  it('asks someone on the waitlist to book a free place, and says a refund was not given', async () => {
+    prisma.booking.findUnique.mockResolvedValue(sampleBooking({ totalMinor: 0 }));
+    await mail.sendPayLink({ bookingId: 'booking-1', to: 'ada@example.com', name: 'Ada', url: 'http://localhost:3001/orders/x', payBy: new Date() });
+    const free = mailbox.assertSent({ to: 'ada@example.com' });
+    expect(free.html).toContain('Book it now');
+    expect(free.html).not.toContain('₹');
+    mailbox.clear();
+    expect((await notice('refund.declined', 'CONFIRMED'))?.html).toContain('Your tickets still work');
+    mailbox.clear();
+    expect(await notice('refund.declined', 'REFUNDED')).toBeUndefined();
   });
 
   const notice = async (type: string, status: string, payload: object = {}, totalMinor = 125000) => {
@@ -192,8 +228,8 @@ function baseBooking() {
         amountMinor: 125000,
         currency: 'INR',
         status: 'CAPTURED',
-        failureMessage: null,
-        paidAt: new Date(),
+        failureMessage: null as string | null,
+        paidAt: new Date() as Date | null,
       },
     ],
   };

@@ -1,42 +1,16 @@
-import {
-  Injectable,
-  Logger,
-  type OnModuleDestroy,
-  type OnModuleInit,
-} from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
+import { Injectable, type OnModuleInit } from '@nestjs/common';
+import { JobsService } from '../infrastructure/jobs/jobs.service.js';
 import { PaymentsService } from './payments.service.js';
 
 @Injectable()
-export class RefundRetryWorker implements OnModuleInit, OnModuleDestroy {
-  private readonly logger = new Logger(RefundRetryWorker.name);
-  private timer: NodeJS.Timeout | undefined;
-
+export class RefundRetryWorker implements OnModuleInit {
   constructor(
     private readonly payments: PaymentsService,
-    private readonly config: ConfigService,
+    private readonly jobs: JobsService,
   ) {}
 
   onModuleInit(): void {
-    if (
-      this.config.get<string>('NODE_ENV') === 'test' ||
-      this.config.get<string>('WORKERS_ENABLED') === 'false'
-    ) {
-      return;
-    }
-    this.timer = setInterval(() => {
-      void this.payments.retryRefunds().catch((error: unknown) => {
-        this.logger.warn(
-          error instanceof Error ? error.message : 'Refund retry failed',
-        );
-      });
-    }, 60_000);
-    this.timer.unref();
-  }
-
-  onModuleDestroy(): void {
-    if (this.timer) {
-      clearInterval(this.timer);
-    }
+    this.jobs.every(60_000, 'refund-retry', () => this.payments.retryRefunds());
+    this.jobs.every(5 * 60_000, 'missed-payments', () => this.payments.findMissedPayments());
   }
 }

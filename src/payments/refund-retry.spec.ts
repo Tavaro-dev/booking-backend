@@ -30,7 +30,7 @@ describe('retryRefunds', () => {
   it('sends an automatic refund again after it failed', async () => {
     const { service, row, refundPayment, finalizeRefund } = setup({});
     await service.retryRefunds();
-    expect(refundPayment).toHaveBeenCalledExactlyOnceWith({ paymentId: 'pay_1', amountMinor: 102 });
+    expect(refundPayment).toHaveBeenCalledExactlyOnceWith({ paymentId: 'pay_1', amountMinor: 102, refundId: 'r1' });
     expect(row).toMatchObject({ status: 'PROCESSED', providerRefundId: 'rfnd_1' });
     expect(finalizeRefund).toHaveBeenCalledWith('r1');
   });

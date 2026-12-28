@@ -79,7 +79,7 @@ describe('Authentication (e2e)', () => {
     expect(login.body.data.accessToken).toBeDefined();
     expect(login.body.data.refreshToken).toBeDefined();
     expect(login.body.data.user.email).toBe(email);
-    expect(login.headers['set-cookie']?.join(';')).toMatch(/HttpOnly/i);
+    expect([login.headers['set-cookie']].flat().join(';')).toMatch(/HttpOnly/i);
 
     const me = await request(app.getHttpServer())
       .get('/api/v1/auth/me')

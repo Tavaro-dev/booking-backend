@@ -1,43 +1,27 @@
 import {
   Injectable,
   Logger,
-  type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
+import { JobsService } from '../infrastructure/jobs/jobs.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { MetricsService } from './metrics.service.js';
 
 @Injectable()
-export class ConsistencyMonitor implements OnModuleInit, OnModuleDestroy {
+export class ConsistencyMonitor implements OnModuleInit {
   private readonly logger = new Logger(ConsistencyMonitor.name);
-  private timer: NodeJS.Timeout | undefined;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly metrics: MetricsService,
-    private readonly config: ConfigService,
+    private readonly jobs: JobsService,
   ) {}
 
   onModuleInit(): void {
-    if (this.config.get<string>('NODE_ENV') === 'test') {
-      return;
-    }
-    this.timer = setInterval(() => {
-      void this.scan().catch((error: unknown) => {
-        this.logger.warn(
-          error instanceof Error ? error.message : 'Consistency scan failed',
-        );
-      });
-    }, 60_000);
-    this.timer.unref();
+    // On every server: each one reports what it counts.
+    this.jobs.every(60_000, 'consistency', () => this.scan(), true);
   }
 
-  onModuleDestroy(): void {
-    if (this.timer) {
-      clearInterval(this.timer);
-    }
-  }
 
   async scan(): Promise<number> {
     const inventoryMismatches = await this.prisma.$queryRaw<

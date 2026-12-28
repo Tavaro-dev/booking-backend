@@ -19,7 +19,7 @@ import {
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
+import { FileInterceptor, NoFilesInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
@@ -41,6 +41,7 @@ import {
   GateScanDto,
   GateSearchDto,
   GuestAnswersDto,
+  GuestRefundDto,
   GuestOrderDto,
   GuestPayVerifyDto,
 } from './dto/guest-order.dto.js';
@@ -53,14 +54,31 @@ import {
   ManageTicketDto,
   StaffActiveDto,
   StaffCreateDto,
+  StaffPowersDto,
 } from './dto/manage.dto.js';
+import { BookingPageDto, CustomerLabelsDto, CustomerPageDto, DraftDto, ReportDto, WaitlistJoinDto } from './dto/insights.dto.js';
+import { InsightsService } from './insights.service.js';
+import { GateService } from './gate.service.js';
+import { StaffService } from './staff.service.js';
 import { StoreService } from './store.service.js';
+import { WaitlistService } from './waitlist.service.js';
+import { WorkspaceService } from './workspace.service.js';
+
+/** A draft carries its photo as text, which is more than a plain body may hold. */
+const DraftForm = () => UseInterceptors(NoFilesInterceptor({ limits: { fieldSize: 5_000_000, fields: 5 } }));
 
 @ApiTags('store')
 @UseGuards(BffGuard)
 @Controller({ version: '1' })
 export class StoreController {
-  constructor(private readonly store: StoreService) {}
+  constructor(
+    private readonly store: StoreService,
+    private readonly team: StaffService,
+    private readonly gate: GateService,
+    private readonly insights: InsightsService,
+    private readonly waitlist: WaitlistService,
+    private readonly workspace: WorkspaceService,
+  ) {}
 
   @Public()
   @Get('store/events')
@@ -102,6 +120,14 @@ export class StoreController {
     @Headers('x-event-pass') pass: string | undefined,
   ) {
     return (await this.store.useCode(id, dto.code, pass ?? '')) ?? null;
+  }
+
+  @Public()
+  @Throttle({ default: { limit: () => bookingThrottleLimit(), ttl: 60_000 } })
+  @HttpCode(200)
+  @Post('store/events/:id/waitlist')
+  joinWaitlist(@Param('id') id: string, @Body() dto: WaitlistJoinDto, @Headers('x-event-pass') pass: string | undefined) {
+    return this.waitlist.join(id, dto, pass ?? '');
   }
 
   @Public()
@@ -155,10 +181,8 @@ export class StoreController {
     return this.store.placeGuestOrder(dto, request.ip, pass ?? '');
   }
 
+  // The order page asks every few seconds while a guest pays, so this keeps the wider everyday limit.
   @Public()
-  @Throttle({
-    default: { limit: () => bookingThrottleLimit(), ttl: 60_000 },
-  })
   @Get('store/orders/current')
   getOrder(@Headers('x-order-token') token: string | undefined) {
     return this.store.getGuestOrder(token ?? '');
@@ -196,6 +220,20 @@ export class StoreController {
   @Post('store/orders/current/pay-test')
   payTest(@Headers('x-order-token') token: string | undefined) {
     return this.store.payGuestTest(token ?? '');
+  }
+
+  @Public()
+  @HttpCode(200)
+  @Post('store/orders/current/take')
+  takeFree(@Headers('x-order-token') token: string | undefined) {
+    return this.store.takeFreeOrder(token ?? '');
+  }
+
+  @Public()
+  @HttpCode(200)
+  @Post('store/orders/current/refund')
+  askRefund(@Headers('x-order-token') token: string | undefined, @Body() dto: GuestRefundDto) {
+    return this.store.askRefund(token ?? '', dto.note);
   }
 
   @Public()
@@ -393,6 +431,142 @@ export class StoreController {
   }
 
   @ApiBearerAuth()
+  @Get('store/manage/settings')
+  settings(@CurrentUser() user: AuthUser) {
+    return this.workspace.settings(user);
+  }
+
+  @ApiBearerAuth()
+  @Patch('store/manage/settings')
+  @UseInterceptors(NoFilesInterceptor({ limits: { fieldSize: 1_000_000, fields: 1 } }))
+  changeSettings(@CurrentUser() user: AuthUser, @Body('payload') payload: string | undefined) {
+    let input: unknown;
+    try {
+      input = JSON.parse(payload ?? '');
+    } catch {
+      throw new BadRequestException('Please check the form.');
+    }
+    return this.workspace.changeSettings(user, input);
+  }
+
+  @ApiBearerAuth()
+  @Get('store/manage/drafts')
+  drafts(@CurrentUser() user: AuthUser) {
+    return this.workspace.drafts(user);
+  }
+
+  @ApiBearerAuth()
+  @Get('store/manage/drafts/:id')
+  async draft(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return { draft: await this.workspace.draft(user, { id }) };
+  }
+
+  @ApiBearerAuth()
+  @Get('store/manage/events/:id/draft')
+  async eventDraft(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return { draft: await this.workspace.draft(user, { site: id }) };
+  }
+
+  @ApiBearerAuth()
+  @Post('store/manage/drafts')
+  @DraftForm()
+  startDraft(@CurrentUser() user: AuthUser, @Body() dto: DraftDto) {
+    return this.workspace.saveDraft(user, { data: dto.data, cover: dto.cover });
+  }
+
+  @ApiBearerAuth()
+  @Put('store/manage/drafts/:id')
+  @DraftForm()
+  saveDraft(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: DraftDto) {
+    return this.workspace.saveDraft(user, { id, version: dto.version ?? 0, data: dto.data, cover: dto.cover });
+  }
+
+  @ApiBearerAuth()
+  @Delete('store/manage/drafts/:id')
+  deleteDraft(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.workspace.deleteDraft(user, id);
+  }
+
+  @ApiBearerAuth()
+  @Get('store/manage/report')
+  report(@CurrentUser() user: AuthUser, @Query() ask: ReportDto) {
+    return this.insights.report(user, ask);
+  }
+
+  @ApiBearerAuth()
+  @Get('store/manage/customers')
+  customers(@CurrentUser() user: AuthUser, @Query() ask: CustomerPageDto) {
+    return this.insights.customers(user, ask);
+  }
+
+  @ApiBearerAuth()
+  @Get('store/manage/customers/insights')
+  customerInsights(@CurrentUser() user: AuthUser) {
+    return this.insights.customerInsights(user);
+  }
+
+  @ApiBearerAuth()
+  @Get('store/manage/customers/:id/about')
+  aboutCustomer(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.insights.about(user, id);
+  }
+
+  @ApiBearerAuth()
+  @Put('store/manage/customers/:id/labels')
+  saveCustomerLabels(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string, @Body() dto: CustomerLabelsDto) {
+    return this.store.saveCustomerLabels(user, id, dto.labels);
+  }
+
+  @ApiBearerAuth()
+  @Delete('store/manage/customers/:id/news')
+  stopNews(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.store.stopNews(user, id);
+  }
+
+  @ApiBearerAuth()
+  @Get('store/manage/customers/:id')
+  customer(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.insights.customer(user, id);
+  }
+
+  @ApiBearerAuth()
+  @Get('store/manage/bookings/page')
+  bookingPage(@CurrentUser() user: AuthUser, @Query() ask: BookingPageDto) {
+    return this.insights.bookings(user, undefined, ask);
+  }
+
+  @ApiBearerAuth()
+  @Get('store/manage/bookings/unpaid')
+  unpaidHolds(@CurrentUser() user: AuthUser) {
+    return this.store.unpaidHolds(user);
+  }
+
+  @ApiBearerAuth()
+  @Get('store/manage/events/:id/bookings/page')
+  eventBookingPage(@CurrentUser() user: AuthUser, @Param('id') id: string, @Query() ask: BookingPageDto) {
+    return this.insights.bookings(user, id, ask);
+  }
+
+  @ApiBearerAuth()
+  @Get('store/manage/events/:id/waitlist')
+  waiting(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.waitlist.list(user, id);
+  }
+
+  @ApiBearerAuth()
+  @HttpCode(200)
+  @Post('store/manage/waitlist/:id/offer')
+  offerPlace(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.waitlist.offer(user, id);
+  }
+
+  @ApiBearerAuth()
+  @Delete('store/manage/waitlist/:id')
+  leaveWaitlist(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.waitlist.remove(user, id);
+  }
+
+  @ApiBearerAuth()
   @Get('store/manage/bookings')
   allBookings(@CurrentUser() user: AuthUser) {
     return this.store.listAllBookings(user);
@@ -464,6 +638,40 @@ export class StoreController {
 
   @ApiBearerAuth()
   @HttpCode(200)
+  @Post('store/manage/bookings/:id/refund')
+  refundBooking(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.store.refundBooking(user, id);
+  }
+
+  @ApiBearerAuth()
+  @HttpCode(200)
+  @Post('store/manage/bookings/:id/refund/decline')
+  declineRefund(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.store.declineRefund(user, id);
+  }
+
+  /** Sends some of them. The page asks again until `left` is 0. */
+  @ApiBearerAuth()
+  @HttpCode(200)
+  @Post('store/manage/events/:id/refunds')
+  refundEvent(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.store.refundEvent(user, id);
+  }
+
+  @ApiBearerAuth()
+  @Delete('store/manage/customers/:id')
+  eraseCustomer(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string) {
+    return this.insights.erase(user, id);
+  }
+
+  @ApiBearerAuth()
+  @HttpCode(200)
   @Post('store/manage/bookings/:id/refunded')
   markRefunded(
     @CurrentUser() user: AuthUser,
@@ -475,13 +683,13 @@ export class StoreController {
   @ApiBearerAuth()
   @Get('store/staff')
   staff(@CurrentUser() user: AuthUser) {
-    return this.store.listStaff(user);
+    return this.team.listStaff(user);
   }
 
   @ApiBearerAuth()
   @Post('store/staff')
   addStaff(@CurrentUser() user: AuthUser, @Body() dto: StaffCreateDto) {
-    return this.store.addStaff(user, dto);
+    return this.team.addStaff(user, dto);
   }
 
   @ApiBearerAuth()
@@ -490,7 +698,7 @@ export class StoreController {
     @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
   ) {
-    return this.store.resetStaffPassword(user, id);
+    return this.team.resetStaffPassword(user, id);
   }
 
   @ApiBearerAuth()
@@ -500,7 +708,17 @@ export class StoreController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: StaffActiveDto,
   ) {
-    return this.store.setStaffActive(user, id, dto.active);
+    return this.team.setStaffActive(user, id, dto.active);
+  }
+
+  @ApiBearerAuth()
+  @Patch('store/staff/:id/powers')
+  setPowers(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: StaffPowersDto,
+  ) {
+    return this.team.setPowers(user, id, dto.blocked);
   }
 
   @ApiBearerAuth()
@@ -526,7 +744,7 @@ export class StoreController {
   @ApiBearerAuth()
   @Get('store/gate/slots')
   gateSlots(@CurrentUser() user: AuthUser) {
-    return this.store.listGateSlots(user);
+    return this.gate.listGateSlots(user);
   }
 
   @ApiBearerAuth()
@@ -535,7 +753,7 @@ export class StoreController {
     @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
   ) {
-    const [slot] = await this.store.listGateSlots(user, id);
+    const [slot] = await this.gate.listGateSlots(user, id);
     return slot ?? null;
   }
 
@@ -550,7 +768,7 @@ export class StoreController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: GateScanDto,
   ) {
-    return this.store.checkIn(user, id, dto.code);
+    return this.gate.checkIn(user, id, dto.code);
   }
 
   @ApiBearerAuth()
@@ -561,7 +779,7 @@ export class StoreController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: GateSearchDto,
   ) {
-    return this.store.findGuests(user, id, dto.search);
+    return this.gate.findGuests(user, id, dto.search);
   }
 
   @ApiBearerAuth()
@@ -571,6 +789,6 @@ export class StoreController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: GateArrivalsDto,
   ) {
-    return this.store.setArrived(user, id, dto.tickets, dto.arrived);
+    return this.gate.setArrived(user, id, dto.tickets, dto.arrived);
   }
 }

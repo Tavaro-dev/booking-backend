@@ -20,7 +20,7 @@ export async function ensureOrganizerCatalog(
   });
 
   const existing = await prisma.venue.findFirst({
-    where: { organizerId },
+    where: { organizerId, city: 'Hyderabad' },
   });
   const venue =
     existing ??

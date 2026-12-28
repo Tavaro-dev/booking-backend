@@ -7,25 +7,26 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import type { Prisma } from '../generated/prisma/client.js';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { Prisma } from '../generated/prisma/client.js';
 import { hashToken } from '../auth/crypto/token-hash.js';
+import { encryptTicketToken } from '../tickets/ticket-token.crypto.js';
 import { PasswordService } from '../auth/password.service.js';
-import { SessionService } from '../auth/session.service.js';
 import type { AuthUser } from '../auth/types/auth-user.js';
 import { slugify } from '../common/slug.js';
+import { assertGst, assertPrice, assertTotal, isDay } from './checks.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { BookingMailService } from '../mail/booking-mail.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
-import { PaymentsService } from '../payments/payments.service.js';
-import { GateLiveService } from './gate-live.service.js';
+import { AUTOMATIC_REFUND, PaymentsService } from '../payments/payments.service.js';
+import { StoreAccess } from './access.js';
+import { fits, leftOf, takesPlaces, ticketsIn, usageOf, type Usage } from './capacity.js';
 import {
   bookingCode,
   MAX_HOLDS_PER_IP,
   MAX_PHOTO,
   MAX_TICKETS,
   photoType,
-  readCode,
 } from './codes.js';
 import type { GuestOrderDto } from './dto/guest-order.dto.js';
 import type {
@@ -33,7 +34,6 @@ import type {
   ManageFormDto,
   ManageSlotDto,
   ManageTicketDto,
-  StaffCreateDto,
 } from './dto/manage.dto.js';
 import {
   asked,
@@ -43,20 +43,29 @@ import {
   parseSettings,
   passFor,
   priceCart,
+  FEE,
+  NO_FEE,
+  type FeeRate,
   publicSettings,
   readAnswers,
   saleState,
   type Answer,
   type Chosen,
   type Settings,
-  type Sums,
 } from './offer.js';
 
 const PAID_BY = ['cash', 'upi', 'bank', 'cheque'];
+const SAME_TICKET = 'Two tickets of an event can\'t have the same name.';
 const PHONE_LIST = 'Phone bookings';
 /** What a held booking needs to say which tickets it has and how it was paid. */
 const HELD = { items: true, slot: { select: { startsAt: true } }, payments: { orderBy: { createdAt: 'desc' }, take: 1 } } as const satisfies Prisma.BookingInclude;
 type HeldBooking = Prisma.BookingGetPayload<{ include: typeof HELD }>;
+/** Refunds that will finish without anyone's help. One nobody retries is left out, so it never hides money still owed. */
+const REFUND_ON_WAY = {
+  where: { OR: [{ status: 'PROCESSING' }, { status: 'PENDING', reason: AUTOMATIC_REFUND }] },
+  select: { amountMinor: true },
+} as const satisfies Prisma.Booking$refundsArgs;
+const DAY = 86_400_000;
 const HOLD_STATUSES = ['RESERVED', 'PAYMENT_PENDING', 'PAYMENT_FAILED'] as const;
 
 function samePass(given: string, expected: string) {
@@ -64,6 +73,20 @@ function samePass(given: string, expected: string) {
   const right = Buffer.from(expected);
   return left.length === right.length && left.length > 0 && timingSafeEqual(left, right);
 }
+
+/** Changes whenever the event, one of its dates or one of its tickets does. */
+function versionOf(event: { updatedAt: Date; slots: { updatedAt: Date }[]; ticketTypes: { updatedAt: Date }[] }) {
+  const rows = [event, ...event.slots, ...event.ticketTypes];
+  return `${Math.max(...rows.map((row) => row.updatedAt.getTime()))}.${event.slots.length}.${event.ticketTypes.length}`;
+}
+
+const assertSame = (version: string | undefined, event: Parameters<typeof versionOf>[0]) => {
+  if (version && version !== versionOf(event)) {
+    throw new ConflictException(
+      'Someone else changed this event after you opened it. Nothing of yours was sent. Open the event again to see their changes, then make yours.',
+    );
+  }
+};
 
 type TicketRow = {
   id: string;
@@ -76,19 +99,25 @@ type TicketRow = {
 };
 
 @Injectable()
-export class StoreService {
+export class StoreService extends StoreAccess {
   private readonly logger = new Logger(StoreService.name);
 
+  /** REFUND_ON_WAY in SQL, for a refund called `r`. */
+  static refundOnWay(r: string) {
+    const at = (column: string) => Prisma.raw(`${r}.${column}`);
+    return Prisma.sql`(${at('status')} = 'PROCESSING' OR (${at('status')} = 'PENDING' AND ${at('reason')} = ${AUTOMATIC_REFUND}))`;
+  }
+
   constructor(
-    private readonly prisma: PrismaService,
+    protected readonly prisma: PrismaService,
     private readonly payments: PaymentsService,
     private readonly passwords: PasswordService,
-    private readonly sessions: SessionService,
     private readonly config: ConfigService,
-    private readonly live: GateLiveService,
     private readonly mail: BookingMailService,
     private readonly notifications: NotificationsService,
-  ) {}
+  ) {
+    super();
+  }
 
   async listBookable() {
     const events = await this.prisma.event.findMany({
@@ -142,10 +171,48 @@ export class StoreService {
     return this.toBookable(event, pass);
   }
 
+  /** A published event a guest may see, for joining its waitlist. */
+  async openEventFor(idOrSlug: string, pass: string) {
+    const event = await this.prisma.event.findFirst({
+      where: { status: 'PUBLISHED', organizer: { status: 'ACTIVE' }, OR: [{ id: this.uuidOrNever(idOrSlug) }, { slug: idOrSlug }] },
+      include: { slots: { where: { startsAt: { gt: new Date() } } }, ticketTypes: true, venue: true },
+    });
+    if (!event || !isLive(event.goesLiveAt)) throw new NotFoundException('Event not found');
+    const settings = parseSettings(event.settings);
+    if (settings.access === 'password' && !samePass(pass, passFor(settings.password))) {
+      throw new BadRequestException('Enter the event password first.');
+    }
+    return event;
+  }
+
+  /** What is left of one date: places for people, and how many of each ticket. The same sums as `ticketsLeft` on the booking site. */
+  async freePlaces(slot: { id: string; capacity: number }, types: TicketRow[], tx: Prisma.TransactionClient | PrismaService = this.prisma, known?: Usage) {
+    const usage = known ?? (await this.slotUsage(slot.id, tx));
+    const left = leftOf(usage, slot.capacity, types);
+    const of = (id: string) => {
+      const type = types.find((row) => row.id === id);
+      if (!type) return 0;
+      return Math.max(0, Math.min(left.tickets(id), Math.floor(Math.min(left.people, left.section(id).people) / type.admits)));
+    };
+    return { people: Math.max(0, left.people), of };
+  }
+
+  /** Tickets with places free that go to people on the waitlist first. Someone who wants more than is left keeps nobody else out. */
+  async keptForWaitlist(slot: { id: string; capacity: number }, types: TicketRow[], settings: Settings, tx: Prisma.TransactionClient | PrismaService = this.prisma, known?: Usage): Promise<string[]> {
+    const { waitlist } = settings;
+    if (!waitlist.open) return [];
+    const line = await tx.waitlistEntry.findMany({ where: { slotId: slot.id, offeredAt: null, removedAt: null }, select: { ticketTypeId: true, quantity: true } });
+    if (!line.length) return [];
+    const free = await this.freePlaces(slot, types, tx, known);
+    const next = line.filter((row) => free.of(row.ticketTypeId) >= row.quantity).map((row) => row.ticketTypeId);
+    return waitlist.on ? [...new Set(next)] : next.length ? types.map((type) => type.id) : [];
+  }
+
   async landingFeed() {
     const events = await this.prisma.event.findMany({
       where: {
         status: 'PUBLISHED',
+        organizer: { status: 'ACTIVE' },
         slots: { some: {} },
         ticketTypes: { some: {} },
         OR: [{ goesLiveAt: null }, { goesLiveAt: { lte: new Date() } }],
@@ -158,8 +225,10 @@ export class StoreService {
       },
       orderBy: { startsAt: 'asc' },
     });
-    return events
-      .filter((event) => parseSettings(event.settings).access === 'public')
+    const shown = events.filter((event) => parseSettings(event.settings).access === 'public');
+    const toCome = (slot: { startsAt: Date }) => slot.startsAt.getTime() > Date.now();
+    const used = await usageOf(this.prisma, shown.flatMap((event) => event.slots.filter(toCome).map((slot) => slot.id)));
+    return shown
       .map((event) => ({
         id: event.slug,
         title: event.title,
@@ -171,6 +240,10 @@ export class StoreService {
         imageSrc: event.imageId ? `/photos/${event.imageId}` : event.coverImageUrl,
         imageAlt: event.imageAlt || event.title,
         slots: event.slots.map((slot) => slot.startsAt.toISOString()),
+        // Every date still to come is full.
+        soldOut:
+          event.slots.some(toCome) &&
+          event.slots.filter(toCome).every((slot) => used(slot.id).peoplePaid + used(slot.id).peopleHeld >= slot.capacity),
         ticketTypes: event.ticketTypes
           .filter((type) => !parseRules(type.rules).hidden)
           .map((type) => ({
@@ -207,6 +280,7 @@ export class StoreService {
     const event = await this.prisma.event.findFirst({
       where: {
         status: 'PUBLISHED',
+        organizer: { status: 'ACTIVE' },
         OR: [{ id: this.uuidOrNever(idOrSlug) }, { slug: idOrSlug }],
       },
     });
@@ -221,6 +295,7 @@ export class StoreService {
     const event = await this.prisma.event.findFirst({
       where: {
         status: 'PUBLISHED',
+        organizer: { status: 'ACTIVE' },
         OR: [{ id: this.uuidOrNever(idOrSlug) }, { slug: idOrSlug }],
         AND: [{ OR: [{ goesLiveAt: null }, { goesLiveAt: { lte: new Date() } }] }],
       },
@@ -247,7 +322,7 @@ export class StoreService {
       return undefined;
     }
     return {
-      promo: { ...promo, limit: null },
+      promo: { ...promo, limit: left[promo.id] ?? null }, // what is left of it, so the page prices as we do
       ticketTypes: promo.reveal
         ? event.ticketTypes
             .map((type) => this.toTicket(type))
@@ -295,10 +370,11 @@ export class StoreService {
       await tx.$queryRaw`SELECT id FROM event_slots WHERE id = ${dto.slotId}::uuid FOR UPDATE`;
       const slot = await tx.eventSlot.findUnique({
         where: { id: dto.slotId },
-        include: { event: { include: { ticketTypes: true } } },
+        include: { event: { include: { ticketTypes: true, organizer: { select: { status: true } } } } },
       });
       if (
         !slot ||
+        slot.event.organizer.status !== 'ACTIVE' ||
         slot.event.status !== 'PUBLISHED' ||
         !isLive(slot.event.goesLiveAt) ||
         slot.startsAt.getTime() <= Date.now()
@@ -401,32 +477,39 @@ export class StoreService {
         promoCode,
         now,
         left,
+        this.fee(),
       );
       if (sums.total > 0 && sums.total < 100) {
         throw new BadRequestException(
           'The smallest payment is ₹1. Please add a little more.',
         );
       }
+      assertTotal(sums.total, sums.lines.map((line, i) => ({ price: line.price, count: lines[i].count })));
       if (
-        !(await this.fits(
-          tx,
-          slot.id,
+        !fits(
+          await this.slotUsage(slot.id, tx),
           slot.capacity,
-          lines.map((line) => ({ type: line.type, count: line.count })),
-          sums.extras,
           slot.event.ticketTypes,
-          settings,
-        ))
+          lines.map((line) => ({ id: line.type.id, count: line.count, admits: line.type.admits })),
+          sums.extras,
+          settings.addons,
+        )
       ) {
         throw new ConflictException(
           "Sorry, there aren't enough tickets left. Please choose fewer, or another date.",
         );
       }
+      const kept = await this.keptForWaitlist(slot, slot.event.ticketTypes, settings, tx);
+      if (lines.some((line) => kept.includes(line.type.id))) {
+        throw new ConflictException('These tickets go to people on the waitlist first. You can join it too.');
+      }
       const promos = [...new Set(sums.lines.map((line) => line.promo).filter(Boolean))].map(
         (id) => ({
           id,
+          // As it was called when they booked, as an offer can be renamed or deleted later.
+          name: settings.promos.find((promo) => promo.id === id)?.name ?? '',
           tickets: lines.reduce(
-            (n, line, i) => n + (sums.lines[i].promo === id ? line.count : 0),
+            (n, _line, i) => n + (sums.lines[i].promo === id ? sums.lines[i].covers : 0),
             0,
           ),
         }),
@@ -440,6 +523,8 @@ export class StoreService {
           subtotalMinor: sums.total - sums.fee,
           discountMinor: sums.discount,
           feeMinor: sums.fee,
+          gstMinor: sums.gst,
+          tokenCiphertext: this.sealed(token),
           totalMinor: sums.total,
           extras: sums.extras as Prisma.InputJsonValue,
           promos: promos as Prisma.InputJsonValue,
@@ -454,6 +539,7 @@ export class StoreService {
           buyerCity: dto.buyer.city.trim(),
           buyerState: dto.buyer.state.trim(),
           buyerPostal: dto.buyer.postal.trim(),
+          wantsNews: dto.buyer.news,
           holdIp: ip,
           expiresAt: new Date(Date.now() + settings.minutes * 60_000),
           items: {
@@ -518,6 +604,44 @@ export class StoreService {
       throw new BadRequestException('This booking has nothing to pay');
     }
     return this.payments.createGuestOrder(booking.id);
+  }
+
+  /** A free place offered from the waitlist, taken by the guest. */
+  async takeFreeOrder(token: string) {
+    const booking = await this.requireGuest(token);
+    if (booking.status !== 'CONFIRMED') {
+      const open = HOLD_STATUSES.includes(booking.status as (typeof HOLD_STATUSES)[number]) && (!booking.expiresAt || booking.expiresAt.getTime() > Date.now());
+      if (!open) throw new ConflictException('These tickets are no longer held for you.');
+      await this.payments.confirmGuestFree(booking.id);
+    }
+    return this.getGuestOrder(token);
+  }
+
+  /** Until when a guest can ask for their money back. Null when they can't. */
+  private refundUntil(booking: { status: string; totalMinor: number; slot: { startsAt: Date } | null; event: { startsAt: Date; settings: Prisma.JsonValue }; tickets: { checkedInAt: Date | null }[] }) {
+    const { refundDays } = parseSettings(booking.event.settings);
+    if (booking.status !== 'CONFIRMED' || booking.totalMinor === 0 || typeof refundDays !== 'number') return null;
+    if (booking.tickets.some((ticket) => ticket.checkedInAt)) return null;
+    const until = new Date((booking.slot?.startsAt ?? booking.event.startsAt).getTime() - refundDays * DAY);
+    return until.getTime() > Date.now() ? until : null;
+  }
+
+  /** The guest asks for their money back. The team decides, so nothing about the booking changes yet. */
+  async askRefund(token: string, note: string) {
+    const booking = await this.requireGuest(token);
+    if (!booking.refundAskedAt) {
+      if (!this.refundUntil(booking)) throw new BadRequestException('This booking can no longer be refunded.');
+      await this.prisma.booking.updateMany({
+        where: { id: booking.id, status: 'CONFIRMED', refundAskedAt: null },
+        data: { refundAskedAt: new Date(), refundNote: note.trim() },
+      });
+    }
+    return this.getGuestOrder(token);
+  }
+
+  /** The guest's link, kept so that emails can carry it. */
+  private sealed(token: string) {
+    return encryptTicketToken(token, this.config.getOrThrow<string>('TICKET_TOKEN_SECRET'));
   }
 
   async verifyGuestPayment(
@@ -586,53 +710,24 @@ export class StoreService {
     return this.getGuestOrder(token);
   }
 
-  staffRole(user: AuthUser): 'admin' | 'organizer' | 'gate' {
-    if (user.roles.includes('ADMIN') || user.roles.includes('SUPER_ADMIN')) {
-      return 'admin';
-    }
-    if (
-      user.roles.includes('ORGANIZER') ||
-      user.roles.includes('ORGANIZER_STAFF')
-    ) {
-      return 'organizer';
-    }
-    if (user.roles.includes('GATE_STAFF')) {
-      return 'gate';
-    }
-    throw new ForbiddenException('Staff only');
+  /** Who is signed in, what they may not do, and the booking fee their pages price with. */
+  async me(user: AuthUser) {
+    return {
+      id: user.id,
+      email: user.email,
+      name: `${user.firstName} ${user.lastName}`.trim(),
+      role: this.staffRole(user),
+      blocked: this.staffRole(user) === 'organizer' ? await this.blockedPowers(user) : [],
+      fee: this.fee(),
+    };
   }
 
-  requireOrganizer(user: AuthUser) {
-    if (this.staffRole(user) === 'gate') {
-      throw new ForbiddenException('Gate staff cannot manage events');
-    }
-  }
-
-  requireGate(user: AuthUser) {
-    this.staffRole(user);
-  }
-
-  requireAdmin(user: AuthUser) {
-    if (this.staffRole(user) !== 'admin') {
-      throw new ForbiddenException('Admin only');
-    }
-  }
-
-  async organizerIdFor(user: AuthUser): Promise<string> {
-    if (user.organizerIds[0]) {
-      return user.organizerIds[0];
-    }
-    if (this.staffRole(user) !== 'admin') {
-      throw new ForbiddenException('This account is not linked to an organizer');
-    }
-    const organizer = await this.prisma.organizer.findFirst({
-      where: { status: 'ACTIVE' },
-      orderBy: { createdAt: 'asc' },
-    });
-    if (!organizer) {
-      throw new NotFoundException('No organizer is configured');
-    }
-    return organizer.id;
+  /** The booking fee and the GST on it, both in percent. */
+  private fee(): FeeRate {
+    return {
+      percent: this.config.get<number>('BOOKING_FEE_PERCENT') ?? FEE.percent,
+      gst: this.config.get<number>('BOOKING_FEE_GST_PERCENT') ?? FEE.gst,
+    };
   }
 
   private uiStatus(status: string): 'draft' | 'published' | 'cancelled' {
@@ -646,19 +741,29 @@ export class StoreService {
     const organizerId = await this.organizerIdFor(user);
     const events = await this.prisma.event.findMany({
       where: { organizerId },
-      include: { slots: true, bookings: { include: { items: true } } },
+      include: { slots: true },
       orderBy: { createdAt: 'desc' },
     });
+    const sums = await this.prisma.$queryRaw<{ id: string; sold: number; revenue: number; due: number }[]>`
+      SELECT b.event_id AS id,
+        coalesce(sum((SELECT sum(i.quantity * i.admits) FROM booking_items i WHERE i.booking_id = b.id)) FILTER (WHERE b.status = 'CONFIRMED'), 0)::int AS sold,
+        coalesce(sum(b.total_minor - b.fee_minor) FILTER (WHERE b.status = 'CONFIRMED'), 0)::float8 AS revenue,
+        (count(*) FILTER (WHERE b.status = 'REFUND_DUE' AND NOT EXISTS (
+          SELECT 1 FROM refunds r WHERE r.booking_id = b.id AND r.amount_minor >= b.total_minor AND ${StoreService.refundOnWay('r')})))::int AS due
+      FROM bookings b JOIN events e ON e.id = b.event_id
+      WHERE e.organizer_id = ${organizerId}::uuid AND b.status IN ('CONFIRMED', 'REFUND_DUE')
+      GROUP BY b.event_id`;
+    const of = new Map(sums.map((row) => [row.id, row]));
     return events.map((event) => {
       const future = event.slots
         .filter((slot) => slot.startsAt.getTime() > Date.now())
         .sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
-      const paid = event.bookings.filter((row) => row.status === 'CONFIRMED');
       const settings = parseSettings(event.settings);
       return {
         id: event.slug,
         title: event.title,
         status: this.uiStatus(event.status),
+        everLive: event.publishedAt !== null,
         nextDate: future[0]?.startsAt ?? null,
         goesLiveAt:
           event.goesLiveAt && event.goesLiveAt.getTime() > Date.now()
@@ -666,13 +771,9 @@ export class StoreService {
             : null,
         organizer: settings.organizer,
         capacity: event.slots.reduce((n, slot) => n + slot.capacity, 0),
-        sold: paid.reduce(
-          (n, row) =>
-            n + row.items.reduce((p, item) => p + item.quantity * item.admits, 0),
-          0,
-        ),
-        revenue: paid.reduce((n, row) => n + row.totalMinor - row.feeMinor, 0),
-        refundsDue: event.bookings.filter((row) => row.status === 'REFUND_DUE').length,
+        sold: of.get(event.id)?.sold ?? 0,
+        revenue: of.get(event.id)?.revenue ?? 0,
+        refundsDue: of.get(event.id)?.due ?? 0,
       };
     });
   }
@@ -681,30 +782,44 @@ export class StoreService {
     this.requireOrganizer(user);
     const event = await this.requireManagedEvent(user, slug);
     const slots = [];
+    const ids = event.slots.map((slot) => slot.id);
+    const used = await usageOf(this.prisma, ids);
+    const come = await ticketsIn(this.prisma, ids);
     for (const slot of event.slots.sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime())) {
-      const usage = await this.slotUsage(slot.id);
-      const arrived = await this.prisma.ticket.count({
-        where: {
-          booking: { slotId: slot.id, status: 'CONFIRMED' },
-          checkedInAt: { not: null },
-        },
-      });
+      const usage = used(slot.id);
       slots.push({
         id: slot.id,
         startsAt: slot.startsAt,
         capacity: slot.capacity,
         sold: usage.peoplePaid,
-        arrived,
+        arrived: come(slot.id).arrived,
         held: usage.peopleHeld,
         revenue: usage.revenue,
       });
     }
     const ticketTypes = [];
+    const sales = await this.prisma.bookingItem.groupBy({
+      by: ['ticketTypeId'],
+      where: { ticketTypeId: { in: event.ticketTypes.map((type) => type.id) }, booking: { status: 'CONFIRMED' } },
+      _sum: { quantity: true, totalMinor: true },
+    });
+    // As `usedTicket` decides it: a checkout that ended without a payment doesn't keep a ticket from being deleted.
+    const inUse = await this.prisma.bookingItem.findMany({
+      where: {
+        ticketTypeId: { in: event.ticketTypes.map((type) => type.id) },
+        NOT: {
+          booking: {
+            confirmedAt: null,
+            payments: { none: { status: { in: ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'] } } },
+            OR: [{ status: { in: ['CANCELLED', 'EXPIRED'] } }, { status: { in: [...HOLD_STATUSES] }, expiresAt: { lte: new Date() } }],
+          },
+        },
+      },
+      distinct: ['ticketTypeId'],
+      select: { ticketTypeId: true },
+    });
     for (const type of event.ticketTypes) {
-      const sold = await this.prisma.bookingItem.aggregate({
-        where: { ticketTypeId: type.id, booking: { status: 'CONFIRMED' } },
-        _sum: { quantity: true, totalMinor: true },
-      });
+      const sold = sales.find((row) => row.ticketTypeId === type.id);
       ticketTypes.push({
         id: type.id,
         name: type.name,
@@ -713,14 +828,17 @@ export class StoreService {
         admits: type.admits,
         quantity: type.quantity,
         rules: parseRules(type.rules),
-        sold: sold._sum.quantity ?? 0,
-        revenue: sold._sum.totalMinor ?? 0,
+        sold: sold?._sum.quantity ?? 0,
+        revenue: sold?._sum.totalMinor ?? 0,
+        used: inUse.some((row) => row.ticketTypeId === type.id),
       });
     }
     return {
       id: event.slug,
       title: event.title,
       status: this.uiStatus(event.status),
+      everLive: event.publishedAt !== null,
+      version: versionOf(event),
       category: event.category.name,
       venue: event.venue.name,
       duration: event.duration,
@@ -751,6 +869,7 @@ export class StoreService {
     }
     if (slug) {
       const event = await this.requireManagedEvent(user, slug);
+      assertSame(dto.version, event);
       const oldImage = event.imageId;
       await this.prisma.event.update({
         where: { id: event.id },
@@ -840,6 +959,15 @@ export class StoreService {
     if (!built.tickets.length) {
       throw new BadRequestException('Add a ticket.');
     }
+    if (new Set(built.tickets.map((ticket) => ticket.input.name.toLowerCase())).size < built.tickets.length) {
+      throw new BadRequestException(SAME_TICKET);
+    }
+    const goesLiveAt = built.liveAt ? this.parseIst(built.liveAt) : null;
+    slots.sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
+    const first = slots[0];
+    if (goesLiveAt && goesLiveAt >= slots.at(-1)!.startsAt) {
+      throw new BadRequestException('Publish before the event starts.');
+    }
     const existing = built.id
       ? await this.requireManagedEvent(user, built.id)
       : null;
@@ -850,6 +978,7 @@ export class StoreService {
       );
     }
     const settings = parseSettings(built.settings);
+    assertGst(settings.gstin, Number((built.settings as { gstRate?: unknown } | undefined)?.gstRate));
     const typed = settings.password.trim();
     settings.password = '';
     if (settings.access === 'password') {
@@ -874,11 +1003,11 @@ export class StoreService {
       throw new BadRequestException('Add a cover photo.');
     }
     const slug = existing?.slug ?? (await this.freeSlug(built.event.title, settings.access !== 'public'));
-    const goesLiveAt = built.liveAt ? this.parseIst(built.liveAt) : null;
-    const first = [...slots].sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime())[0];
-    const tickets = await this.prisma.$transaction(async (tx) => {
+    const saved = await this.prisma.$transaction(async (tx) => {
       if (existing) {
         await tx.$queryRaw`SELECT id FROM event_slots WHERE event_id = ${existing.id}::uuid ORDER BY id FOR UPDATE`;
+        const now = await tx.event.findUniqueOrThrow({ where: { id: existing.id }, include: { slots: true, ticketTypes: true } });
+        assertSame(built.version, now);
       }
       const event = existing
         ? await tx.event.update({
@@ -927,38 +1056,30 @@ export class StoreService {
             },
           });
       const keepStarts = slots.map((slot) => slot.startsAt);
-      const future = await tx.eventSlot.findMany({
-        where: { eventId: event.id, startsAt: { gt: new Date() } },
-      });
-      for (const slot of future) {
-        if (keepStarts.some((at) => at.getTime() === slot.startsAt.getTime())) {
-          continue;
-        }
-        const bookings = await tx.booking.count({ where: { slotId: slot.id } });
-        if (bookings > 0) {
+      // All the dates at once: an event can have 100 of them.
+      const gone = (
+        await tx.eventSlot.findMany({
+          where: { eventId: event.id, startsAt: { gt: new Date(), notIn: keepStarts } },
+          select: { id: true },
+        })
+      ).map((slot) => slot.id);
+      if (gone.length) {
+        if (await this.usedSlots(tx, gone)) {
           throw new ConflictException(
             'A date or start time you changed has bookings, so it has to stay. Put it back as it was, then send the changes.',
           );
         }
-        await tx.eventSlot.delete({ where: { id: slot.id } });
+        await tx.eventSlot.deleteMany({ where: { id: { in: gone } } });
       }
-      for (const slot of slots) {
-        await tx.eventSlot.upsert({
-          where: {
-            eventId_startsAt: { eventId: event.id, startsAt: slot.startsAt },
-          },
-          update: { capacity: slot.capacity },
-          create: { eventId: event.id, startsAt: slot.startsAt, capacity: slot.capacity },
-        });
-      }
-      const liveSlots = await tx.eventSlot.findMany({
-        where: { eventId: event.id, startsAt: { gt: new Date() } },
+      await tx.eventSlot.updateMany({
+        where: { eventId: event.id, startsAt: { in: keepStarts } },
+        data: { capacity: built.capacity },
       });
-      let most = 0;
-      for (const slot of liveSlots) {
-        const usage = await this.slotUsage(slot.id, tx);
-        most = Math.max(most, usage.peoplePaid + usage.peopleHeld);
-      }
+      await tx.eventSlot.createMany({
+        data: slots.map((slot) => ({ ...slot, eventId: event.id })),
+        skipDuplicates: true,
+      });
+      const { most, sold: soldMost } = existing ? await this.busiest(tx, event.id) : { most: 0, sold: {} as Record<string, number> };
       if (most > slots[0].capacity) {
         throw new BadRequestException(
           `${most} places are already booked or being paid for on one date, so there can't be fewer than that.`,
@@ -979,8 +1100,7 @@ export class StoreService {
         if (keep.includes(type.id)) {
           continue;
         }
-        const sold = await tx.bookingItem.count({ where: { ticketTypeId: type.id } });
-        if (sold > 0) {
+        if (await this.usedTicket(tx, type.id)) {
           throw new ConflictException(
             'A ticket you removed has bookings, so it has to stay. Put it back as it was, then send the changes.',
           );
@@ -988,10 +1108,18 @@ export class StoreService {
         await tx.ticketInventory.deleteMany({ where: { ticketTypeId: type.id } });
         await tx.ticketType.delete({ where: { id: type.id } });
       }
+      // Names are unique in an event, so tickets that swap names let go of the old ones first.
+      for (const [position, id] of keep.entries()) {
+        if (id && before.find((row) => row.id === id)?.name !== built.tickets[position].input.name) {
+          await tx.ticketType.update({ where: { id }, data: { name: id } });
+        }
+      }
       const ids: string[] = [];
       for (const [position, ticket] of built.tickets.entries()) {
-        this.assertPrice(ticket.input.price);
+        assertPrice(ticket.input.price);
+        this.assertRules(ticket.rules);
         const was = keep[position];
+        if (was) this.assertQuantity(ticket.input, soldMost[was]);
         const data = {
           name: ticket.input.name,
           description: ticket.input.description,
@@ -1017,13 +1145,14 @@ export class StoreService {
       if (!existing) {
         await this.writeFirstLists(tx, event.id, lists);
       }
-      return ids;
-    });
+      const now = await tx.event.findUniqueOrThrow({ where: { id: event.id }, include: { slots: true, ticketTypes: true } });
+      return { tickets: ids, version: versionOf(now) };
+    }, { timeout: 20_000 });
     if (photo && existing?.imageId && imageId !== existing.imageId) {
       await this.prisma.eventImage.delete({ where: { id: existing.imageId } }).catch(() => undefined);
     }
     await this.audit(user.id, existing ? 'event.update' : 'event.create', slug);
-    return { id: slug, tickets };
+    return { id: slug, ...saved };
   }
 
   async publish(user: AuthUser, slug: string) {
@@ -1041,13 +1170,14 @@ export class StoreService {
     if (missing.length) {
       throw new BadRequestException(`Before publishing, add ${missing.join(' and ')}.`);
     }
-    const first = [...event.slots].sort(
-      (a, b) => a.startsAt.getTime() - b.startsAt.getTime(),
-    )[0];
+    const first = event.slots
+      .filter((slot) => slot.startsAt.getTime() > Date.now())
+      .sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime())[0];
     await this.prisma.event.update({
       where: { id: event.id },
       data: {
         status: 'PUBLISHED',
+        updatedAt: event.updatedAt, // on or off sale, it is still the same event to whoever is editing it
         publishedAt: new Date(),
         startsAt: first.startsAt,
         endsAt: new Date(first.startsAt.getTime() + 3 * 3_600_000),
@@ -1065,35 +1195,50 @@ export class StoreService {
     }
     await this.prisma.event.update({
       where: { id: event.id },
-      data: { status: 'UNPUBLISHED' },
+      data: { status: 'UNPUBLISHED', updatedAt: event.updatedAt },
     });
     await this.audit(user.id, 'event.unpublish', event.id);
   }
 
   async cancelEvent(user: AuthUser, slug: string) {
     this.requireOrganizer(user);
+    await this.requirePower(user, 'cancel');
     const event = await this.requireManagedEvent(user, slug);
+    await this.callOff(event.id);
+    await this.audit(user.id, 'event.cancel', event.id);
+  }
+
+  /** Calls an event off: holds end, tickets stop, paid guests are owed their money, and everyone is told. Admins come here too. */
+  async callOff(eventId: string) {
+    const last = await this.prisma.eventSlot.findFirst({ where: { eventId }, orderBy: { startsAt: 'desc' }, select: { startsAt: true } });
+    if (last && last.startsAt.getTime() < Date.now() - DAY) {
+      throw new BadRequestException("This event is over, so it can't be cancelled. Refund single bookings instead.");
+    }
     const cancelled = await this.prisma.$transaction(async (tx) => {
       await tx.event.update({
-        where: { id: event.id },
+        where: { id: eventId },
         data: { status: 'CANCELLED' },
       });
+      // Those still paying first. One who has just paid is then found below, with the rest.
+      await tx.booking.updateMany({
+        where: { eventId, slotId: { not: null }, status: { in: [...HOLD_STATUSES] } },
+        data: { status: 'CANCELLED', cancelledAt: new Date() },
+      });
       const paid = await tx.booking.updateManyAndReturn({
-        where: { eventId: event.id, status: 'CONFIRMED', totalMinor: { gt: 0 } },
+        where: { eventId, status: 'CONFIRMED', totalMinor: { gt: 0 } },
         data: { status: 'REFUND_DUE' },
       });
       const free = await tx.booking.updateManyAndReturn({
-        where: { eventId: event.id, status: 'CONFIRMED', totalMinor: 0 },
+        where: { eventId, status: 'CONFIRMED', totalMinor: 0 },
         data: { status: 'CANCELLED', cancelledAt: new Date() },
       });
       await tx.ticket.updateMany({
-        where: { eventId: event.id, status: { in: ['VALID', 'CHECKED_IN'] } },
+        where: { eventId, status: { in: ['VALID', 'CHECKED_IN'] } },
         data: { status: 'CANCELLED' },
       });
       return [...paid, ...free];
     });
     await Promise.all(cancelled.map((booking) => this.tell(booking, 'booking.cancelled', { wholeEvent: true })));
-    await this.audit(user.id, 'event.cancel', event.id);
   }
 
   async addSlot(user: AuthUser, slug: string, dto: ManageSlotDto) {
@@ -1103,9 +1248,12 @@ export class StoreService {
     if (startsAt.getTime() <= Date.now()) {
       throw new BadRequestException('Choose a date and time still to come');
     }
-    await this.prisma.eventSlot.create({
-      data: { eventId: event.id, startsAt, capacity: dto.capacity },
-    });
+    await this.unlessTaken(
+      this.prisma.eventSlot.create({
+        data: { eventId: event.id, startsAt, capacity: dto.capacity },
+      }),
+      'This event already has that date and time.',
+    );
     await this.audit(user.id, 'slot.add', event.id);
   }
 
@@ -1140,8 +1288,8 @@ export class StoreService {
       if (!slot) {
         throw new NotFoundException('Date not found');
       }
-      const bookings = await tx.booking.count({ where: { slotId } });
-      if (bookings > 0) {
+      await tx.$queryRaw`SELECT id FROM event_slots WHERE id = ${slotId}::uuid FOR UPDATE`;
+      if (await this.usedSlots(tx, [slotId])) {
         throw new ConflictException("This has bookings, so it can't be deleted.");
       }
       await tx.eventSlot.delete({ where: { id: slotId } });
@@ -1158,36 +1306,70 @@ export class StoreService {
 
   async addTicket(user: AuthUser, slug: string, dto: ManageTicketDto) {
     this.requireOrganizer(user);
-    this.assertPrice(dto.price);
+    assertPrice(dto.price);
     const event = await this.requireManagedEvent(user, slug);
-    const type = await this.prisma.ticketType.create({
-      data: {
-        eventId: event.id,
-        name: dto.name.trim(),
-        description: dto.description?.trim() ?? '',
-        priceMinor: dto.price,
-        admits: dto.admits,
-        quantity: dto.quantity ?? null,
-        sortOrder: event.ticketTypes.length,
-        rules: parseRules(dto.rules) as Prisma.InputJsonValue,
-      },
-    });
+    this.assertRules(parseRules(dto.rules));
+    if (event.ticketTypes.some((row) => row.name.toLowerCase() === dto.name.toLowerCase())) {
+      throw new ConflictException(SAME_TICKET);
+    }
+    const type = await this.unlessTaken(
+      this.prisma.ticketType.create({
+        data: {
+          eventId: event.id,
+          name: dto.name.trim(),
+          description: dto.description?.trim() ?? '',
+          priceMinor: dto.price,
+          admits: dto.admits,
+          quantity: dto.quantity ?? null,
+          sortOrder: event.ticketTypes.length,
+          rules: parseRules(dto.rules) as Prisma.InputJsonValue,
+        },
+      }),
+      SAME_TICKET,
+    );
     await this.prisma.ticketInventory.create({
       data: {
         ticketTypeId: type.id,
         totalQuantity: dto.quantity ?? 100_000,
       },
     });
+    await this.startGst(event.organizerId, event.id, type.id);
+  }
+
+  /**
+   * An event keeps the GST it was published with. Once a ticket on sale is set to charge it, the event takes it on
+   * from Settings, and its other tickets stay as guests see them now until someone switches them on too.
+   */
+  private async startGst(organizerId: string, eventId: string, ticketTypeId: string) {
+    const type = await this.prisma.ticketType.findUniqueOrThrow({ where: { id: ticketTypeId }, include: { event: { select: { settings: true } } } });
+    if (!type.priceMinor && !parseRules(type.rules).donation) return;
+    if (!parseRules(type.rules).gst || parseSettings(type.event.settings).gstRate > 0) return;
+    const saved = await this.prisma.organizerSettings.findUnique({ where: { organizerId } });
+    const tax = (saved?.data as { tax?: { on?: boolean; gstin?: string; rate?: string; mode?: string; exempt?: boolean } } | null)?.tax;
+    if (!tax?.on) return;
+    const gst = JSON.stringify({
+      gstin: (tax.gstin ?? '').replace(/\s/g, '').toUpperCase(),
+      gstRate: Number(tax.rate), gstMode: tax.mode === 'include' ? 'include' : 'add', gstExempt: tax.exempt === true,
+    });
+    await this.prisma.$transaction([
+      this.prisma.$executeRaw`UPDATE ticket_types SET rules = rules || '{"gst": false}'::jsonb WHERE event_id = ${eventId}::uuid AND id <> ${ticketTypeId}::uuid`,
+      this.prisma.$executeRaw`UPDATE events SET settings = settings || ${gst}::jsonb, updated_at = now() WHERE id = ${eventId}::uuid`,
+    ]);
   }
 
   async updateTicket(user: AuthUser, ticketTypeId: string, dto: ManageTicketDto) {
     this.requireOrganizer(user);
-    this.assertPrice(dto.price);
+    assertPrice(dto.price);
     const type = await this.prisma.ticketType.findFirst({
       where: { id: ticketTypeId, event: { organizerId: await this.organizerIdFor(user) } },
+      include: { event: { select: { ticketTypes: { select: { id: true, name: true } } } } },
     });
     if (!type) {
       throw new NotFoundException('Ticket type not found');
+    }
+    if (dto.rules) this.assertRules(parseRules(dto.rules));
+    if (type.event.ticketTypes.some((row) => row.id !== type.id && row.name.toLowerCase() === dto.name.toLowerCase())) {
+      throw new ConflictException(SAME_TICKET);
     }
     const inventory = await this.prisma.ticketInventory.findUnique({
       where: { ticketTypeId },
@@ -1201,26 +1383,35 @@ export class StoreService {
         'Quantity cannot be below tickets already sold or held.',
       );
     }
-    await this.prisma.ticketType.update({
-      where: { id: ticketTypeId },
-      data: {
-        name: dto.name.trim(),
-        description: dto.description?.trim() ?? '',
-        priceMinor: dto.price,
-        admits: dto.admits,
-        quantity: dto.quantity ?? null,
-        // Questions and discounts point at the key, so it stays as it was.
-        ...(dto.rules
-          ? { rules: { ...parseRules(dto.rules), key: parseRules(type.rules).key || parseRules(dto.rules).key } as Prisma.InputJsonValue }
-          : {}),
-      },
-    });
+    await this.unlessTaken(
+      this.prisma.$transaction(async (tx) => {
+        // Guests hold tickets with the date locked, so nobody can take one between the count and the change.
+        await tx.$queryRaw`SELECT id FROM event_slots WHERE event_id = ${type.eventId}::uuid ORDER BY id FOR UPDATE`;
+        this.assertQuantity(dto, (await this.busiest(tx, type.eventId)).sold[type.id]);
+        await tx.ticketType.update({
+          where: { id: ticketTypeId },
+          data: {
+            name: dto.name.trim(),
+            description: dto.description?.trim() ?? '',
+            priceMinor: dto.price,
+            admits: dto.admits,
+            quantity: dto.quantity ?? null,
+            // Questions and discounts point at the key, so it stays as it was.
+            ...(dto.rules
+              ? { rules: { ...parseRules(dto.rules), key: parseRules(type.rules).key || parseRules(dto.rules).key } as Prisma.InputJsonValue }
+              : {}),
+          },
+        });
+      }),
+      SAME_TICKET,
+    );
     if (inventory) {
       await this.prisma.ticketInventory.update({
         where: { ticketTypeId },
         data: { totalQuantity: total },
       });
     }
+    await this.startGst(await this.organizerIdFor(user), type.eventId, type.id);
   }
 
   async deleteTicket(user: AuthUser, ticketTypeId: string) {
@@ -1231,14 +1422,91 @@ export class StoreService {
     if (!type) {
       throw new NotFoundException('Ticket type not found');
     }
-    const sold = await this.prisma.bookingItem.count({
-      where: { ticketTypeId },
+    await this.prisma.$transaction(async (tx) => {
+      // Dates, then the event: the order everything else locks them in.
+      await tx.$queryRaw`SELECT id FROM event_slots WHERE event_id = ${type.eventId}::uuid ORDER BY id FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM events WHERE id = ${type.eventId}::uuid FOR UPDATE`;
+      if (await this.usedTicket(tx, ticketTypeId)) {
+        throw new ConflictException("This has bookings, so it can't be deleted.");
+      }
+      await tx.ticketInventory.deleteMany({ where: { ticketTypeId } });
+      await tx.ticketType.delete({ where: { id: ticketTypeId } });
+      const event = await tx.event.findUniqueOrThrow({
+        where: { id: type.eventId },
+        select: { status: true, _count: { select: { ticketTypes: true } } },
+      });
+      if (event.status === 'PUBLISHED' && event._count.ticketTypes === 0) {
+        throw new BadRequestException(
+          'A published event needs at least one ticket. Add another first, or take the event off sale.',
+        );
+      }
     });
-    if (sold > 0) {
-      throw new ConflictException("This has bookings, so it can't be deleted.");
+  }
+
+  /**
+   * Bookings that ended without a payment let go of their date or ticket, so it can be deleted.
+   * The booking and its payment stay: money that still arrives has to find them, and is then sent back.
+   */
+  private async letGo(tx: Prisma.TransactionClient, of: Prisma.BookingWhereInput) {
+    const unpaid = {
+      ...of,
+      confirmedAt: null,
+      payments: { none: { status: { in: ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'] } } },
+      OR: [
+        { status: { in: ['CANCELLED', 'EXPIRED'] } },
+        { status: { in: [...HOLD_STATUSES] }, expiresAt: { lte: new Date() } },
+      ],
+    } satisfies Prisma.BookingWhereInput;
+    const rows = await tx.booking.updateManyAndReturn({
+      where: unpaid,
+      data: { status: 'CANCELLED', cancelledAt: new Date() },
+      select: { id: true },
+    });
+    return rows.map((row) => row.id);
+  }
+
+  /** Whether any of these dates has a booking, or someone from a guest list who came. The dates are locked. */
+  private async usedSlots(tx: Prisma.TransactionClient, ids: string[]) {
+    const slotId = { in: ids };
+    const free = await this.letGo(tx, { slotId });
+    await tx.booking.updateMany({ where: { id: { in: free } }, data: { slotId: null } });
+    return (await tx.booking.count({ where: { slotId } })) + (await tx.listEntry.count({ where: { slotId } })) > 0;
+  }
+
+  /** Whether a ticket has a booking. The event's dates are locked. */
+  private async usedTicket(tx: Prisma.TransactionClient, ticketTypeId: string) {
+    const free = await this.letGo(tx, { items: { some: { ticketTypeId } } });
+    await tx.bookingItem.deleteMany({ where: { ticketTypeId, bookingId: { in: free } } });
+    return (await tx.bookingItem.count({ where: { ticketTypeId } })) > 0;
+  }
+
+  /** What is sold or held on the fullest date to come: in people, and of each ticket. */
+  private async busiest(tx: Prisma.TransactionClient, eventId: string) {
+    const rows = await tx.$queryRaw<{ slot: string; type: string; people: number; count: number }[]>`
+      SELECT b.slot_id::text AS slot, i.ticket_type_id::text AS type, sum(i.quantity * i.admits)::int AS people, sum(i.quantity)::int AS count
+      FROM bookings b JOIN booking_items i ON i.booking_id = b.id JOIN event_slots s ON s.id = b.slot_id
+      WHERE b.event_id = ${eventId}::uuid AND s.starts_at > now()
+        AND (b.status = 'CONFIRMED' OR (b.status::text IN (${Prisma.join([...HOLD_STATUSES])}) AND b.expires_at > now()))
+      GROUP BY 1, 2`;
+    const people: Record<string, number> = {};
+    const sold: Record<string, number> = {};
+    for (const row of rows) {
+      people[row.slot] = (people[row.slot] ?? 0) + row.people;
+      sold[row.type] = Math.max(sold[row.type] ?? 0, row.count);
     }
-    await this.prisma.ticketInventory.deleteMany({ where: { ticketTypeId } });
-    await this.prisma.ticketType.delete({ where: { id: ticketTypeId } });
+    return { most: Math.max(0, ...Object.values(people)), sold };
+  }
+
+  private assertQuantity(ticket: { name: string; quantity?: number | null }, sold = 0) {
+    if (ticket.quantity != null && ticket.quantity < sold) {
+      throw new ConflictException(`${sold} of ${ticket.name} are already sold or being paid for. Set a higher quantity.`);
+    }
+  }
+
+  private assertRules(rules: { min: number; max: number }) {
+    if (rules.min > rules.max) {
+      throw new BadRequestException("The fewest tickets in a booking can't be more than the most.");
+    }
   }
 
   async listBookings(user: AuthUser, slug: string, search = '') {
@@ -1252,9 +1520,10 @@ export class StoreService {
   }
 
   /** Every booking of every event this person runs, newest first. */
-  // ponytail: all rows at once, as for one event. Group and page in SQL if an organizer passes tens of thousands.
+  // Only for the download: pages ask InsightsService for the part they show.
   async listAllBookings(user: AuthUser) {
     this.requireOrganizer(user);
+    await this.requirePower(user, 'export');
     return this.bookingRows({ event: { organizerId: await this.organizerIdFor(user) } });
   }
 
@@ -1268,19 +1537,34 @@ export class StoreService {
     const key = await this.customerKey(user, bookingId);
     const note = text.trim();
     if (note) {
-      await this.prisma.customerNote.upsert({
-        where: { organizerId_customer: key },
-        create: { ...key, note },
-        update: { note },
-      });
+      await this.prisma.customerNote.upsert({ where: { organizerId_customer: key }, create: { ...key, note }, update: { note } });
     } else {
-      await this.prisma.customerNote.deleteMany({ where: key });
+      await this.prisma.customerNote.deleteMany({ where: { ...key, labels: { isEmpty: true } } });
+      await this.prisma.customerNote.updateMany({ where: key, data: { note } }); // their labels stay
     }
     await this.audit(user.id, 'customer.note', bookingId);
   }
 
+  async saveCustomerLabels(user: AuthUser, bookingId: string, given: string[]) {
+    const key = await this.customerKey(user, bookingId);
+    // One label however it was typed: "vip" and "VIP" are the same, as it was first written.
+    const saved = await this.prisma.$queryRaw<{ label: string }[]>`SELECT DISTINCT unnest(labels) AS label FROM customer_notes WHERE organizer_id = ${key.organizerId}::uuid ORDER BY 1`;
+    const known = new Map(saved.map(({ label }) => [label.toLowerCase(), label]));
+    const labels = [...new Map(given.map((label) => label.trim().replace(/\s+/g, ' ')).filter(Boolean).map((label) => [label.toLowerCase(), known.get(label.toLowerCase()) ?? label])).values()];
+    await this.prisma.customerNote.upsert({ where: { organizerId_customer: key }, create: { ...key, note: '', labels }, update: { labels } });
+    await this.audit(user.id, 'customer.labels', bookingId);
+  }
+
+  /** They asked the team not to send news and offers any more. */
+  async stopNews(user: AuthUser, bookingId: string) {
+    const { organizerId, customer } = await this.customerKey(user, bookingId);
+    await this.prisma.$executeRaw`UPDATE bookings b SET wants_news = false FROM events e
+      WHERE e.id = b.event_id AND e.organizer_id = ${organizerId}::uuid AND coalesce(nullif(lower(b.buyer_email), ''), nullif(b.buyer_phone, ''), b.id::text) = ${customer}`;
+    await this.audit(user.id, 'customer.news_stopped', bookingId);
+  }
+
   /** Who a booking belongs to: the same rule as `guestBook` in the organizer app. */
-  private async customerKey(user: AuthUser, bookingId: string) {
+  async customerKey(user: AuthUser, bookingId: string) {
     this.requireOrganizer(user);
     const organizerId = await this.organizerIdFor(user);
     const booking = await this.prisma.booking.findFirst({
@@ -1293,17 +1577,31 @@ export class StoreService {
     return { organizerId, customer: booking.buyerEmail?.toLowerCase() || booking.buyerPhone || booking.id };
   }
 
-  private async bookingRows(where: Prisma.BookingWhereInput) {
+  /** Whether all of the money is already on its way back, with nothing left for the team to send. */
+  private refunding(row: { totalMinor: number; refunds?: { amountMinor: number }[] }) {
+    return (row.refunds ?? []).some((refund) => refund.amountMinor >= row.totalMinor);
+  }
+
+  /** `unfinished`: the caller picked checkouts nobody paid for, which are never shown otherwise. */
+  async bookingRows(where: Prisma.BookingWhereInput, unfinished = false) {
     const rows = await this.prisma.booking.findMany({
-      where: { ...where, status: { in: ['CONFIRMED', 'REFUND_DUE', 'REFUNDED'] } },
+      where: {
+        ...where,
+        ...(!unfinished && {
+          OR: [
+            { status: { in: ['CONFIRMED', 'REFUND_DUE', 'REFUNDED'] } },
+            { status: 'CANCELLED', confirmedAt: { not: null } }, // a free booking called off, not a hold given up
+          ],
+        }),
+      },
       include: {
-        event: { select: { slug: true, title: true, startsAt: true } },
+        event: { select: { slug: true, title: true, status: true, startsAt: true, settings: true } },
         items: true,
         slot: true,
-        tickets: true,
+        tickets: { orderBy: { position: 'asc' } },
         payments: { orderBy: { createdAt: 'desc' }, take: 1 },
+        refunds: REFUND_ON_WAY,
       },
-      orderBy: { confirmedAt: 'desc' },
     });
     // The newest tickets email of each booking. A send takes seconds, and its retries under a minute.
     const mails = await this.prisma.$queryRaw<{ id: string; unsent: boolean }[]>`
@@ -1314,17 +1612,29 @@ export class StoreService {
       ORDER BY payload->>'bookingId', created_at DESC
     `;
     const unsent = new Set(mails.filter((mail) => mail.unsent).map((mail) => mail.id));
-    return rows.map((row) => ({
+    const doors = [...new Set(rows.flatMap((row) => row.tickets.flatMap((ticket) => ticket.checkedInBy ?? [])))];
+    const names = new Map(
+      doors.length
+        ? (await this.prisma.user.findMany({ where: { id: { in: doors } }, select: { id: true, firstName: true, lastName: true } })).map(
+            (user) => [user.id, `${user.firstName} ${user.lastName}`.trim()],
+          )
+        : [],
+    );
+    const site = unfinished ? this.customerSite() : '';
+    const list = rows.map((row) => ({
       event: row.event.title,
       eventId: row.event.slug,
       id: row.id,
       code: row.code ?? '',
-      status:
-        row.status === 'CONFIRMED'
+      status: unfinished
+        ? 'unfinished'
+        : row.status === 'CONFIRMED'
           ? 'paid'
           : row.status === 'REFUND_DUE'
             ? 'refund_due'
-            : 'refunded',
+            : row.status === 'CANCELLED'
+              ? 'cancelled'
+              : 'refunded',
       name: row.buyerName ?? '',
       email: row.buyerEmail ?? '',
       phone: row.buyerPhone ?? '',
@@ -1335,22 +1645,56 @@ export class StoreService {
       total: row.totalMinor,
       people: row.items.reduce((n, item) => n + item.quantity * item.admits, 0),
       arrived: row.tickets.filter((ticket) => ticket.checkedInAt).length,
+      arrivals: row.tickets.flatMap((ticket) =>
+        ticket.checkedInAt
+          ? [{
+              ticket: row.items.find((item) => item.id === ticket.bookingItemId)?.name || 'Ticket',
+              position: ticket.position,
+              at: ticket.checkedInAt,
+              by: names.get(ticket.checkedInBy ?? '') ?? '',
+            }]
+          : [],
+      ),
       startsAt: row.slot?.startsAt ?? row.event.startsAt,
-      paidAt: row.confirmedAt,
+      // Paid too late, or for a cancelled event: never confirmed, but the money did arrive.
+      paidAt: row.confirmedAt ?? row.payments[0]?.paidAt ?? row.createdAt,
+      refunding: row.status === 'REFUND_DUE' && this.refunding(row),
       ticketsUnsent: row.status === 'CONFIRMED' && unsent.has(row.id),
       tickets: row.items
         .map((item) => `${item.name || 'Ticket'} × ${item.quantity}`)
         .join(', '),
-      paymentId: row.payments[0]?.providerPaymentId ?? '',
-      paidBy: this.paidBy(row.totalMinor, row.payments[0]),
+      paymentId: unfinished ? '' : (row.payments[0]?.providerPaymentId ?? ''),
+      paidBy: unfinished ? '' : this.paidBy(row.totalMinor, row.payments[0]),
+      // Where they can still book it, for a reminder. Empty once it can't be.
+      bookUrl:
+        unfinished && row.event.status === 'PUBLISHED' && (row.slot?.startsAt ?? row.event.startsAt).getTime() > Date.now()
+          ? `${site}/events/${row.event.slug}`
+          : '',
       extras: this.asExtras(row.extras),
       answers: this.asAnswers(row.answers),
+      offers: this.offersOf(row.promos, row.event.settings),
       discount: row.items.reduce((n, item) => n + item.discountMinor, 0),
       fee: row.feeMinor,
+      gst: row.gstMinor,
+      /** They asked for their money back, and nobody has answered yet. */
+      refundAsk: row.status === 'CONFIRMED' && row.refundAskedAt && !row.refundDeclinedAt ? { at: row.refundAskedAt, note: row.refundNote ?? '' } : null,
     }));
+    return list.sort((a, b) => (b.paidAt?.getTime() ?? 0) - (a.paidAt?.getTime() ?? 0));
+  }
+
+  /** The offers and codes a booking used, by name. Those from before names were kept are looked up in the event. */
+  offersOf(used: Prisma.JsonValue, settings: Prisma.JsonValue) {
+    const known = new Map(parseSettings(settings).promos.map((promo) => [promo.id, promo.name]));
+    return (Array.isArray(used) ? used : []).flatMap((x) => {
+      const { id, name, tickets } = x as { id?: string; name?: string; tickets?: number };
+      const now = known.get(id ?? '');
+      return id ? [{ name: name || now || 'An offer since deleted', tickets: tickets ?? 0 }] : [];
+    });
   }
 
   async bookingsCsv(user: AuthUser, slug: string) {
+    this.requireOrganizer(user);
+    await this.requirePower(user, 'export');
     const rows = await this.listBookings(user, slug);
     const cell = (value: string | number) => {
       const text = String(value);
@@ -1376,6 +1720,7 @@ export class StoreService {
         'Add-ons and donations',
         'Discount (INR)',
         'Payment fee (INR)',
+        'GST (INR)',
         'Answers',
       ],
       ...rows.map((row) => [
@@ -1393,6 +1738,7 @@ export class StoreService {
         row.extras.map((item) => `${item.name} x ${item.count}`).join(', '),
         row.discount / 100,
         row.fee / 100,
+        row.gst / 100,
         row.answers.map((answer) => `${answer.question}: ${answer.value}`).join('; '),
       ]),
     ];
@@ -1402,7 +1748,7 @@ export class StoreService {
   /** Emails the customer. What was done to the booking stands even if this can't be queued. */
   private async tell(
     booking: { id: string; userId: string | null; buyerEmail: string | null },
-    type: 'booking.cancelled' | 'refund.updated',
+    type: 'booking.cancelled' | 'refund.updated' | 'refund.declined',
     payload: Record<string, unknown>,
   ) {
     try {
@@ -1414,6 +1760,7 @@ export class StoreService {
 
   async cancelPaidBooking(user: AuthUser, bookingId: string) {
     this.requireOrganizer(user);
+    await this.requirePower(user, 'cancel');
     const booking = await this.prisma.booking.findFirst({
       where: { id: bookingId, event: { organizerId: await this.organizerIdFor(user) } },
     });
@@ -1437,6 +1784,26 @@ export class StoreService {
     await this.audit(user.id, 'booking.cancel', bookingId);
   }
 
+  /** The guest asked for their money back and doesn't get it. Their tickets still work. */
+  async declineRefund(user: AuthUser, bookingId: string) {
+    this.requireOrganizer(user);
+    await this.requirePower(user, 'refund');
+    const booking = await this.prisma.booking.findFirst({
+      where: { id: bookingId, event: { organizerId: await this.organizerIdFor(user) } },
+    });
+    const { count } = booking
+      ? await this.prisma.booking.updateMany({
+          where: { id: booking.id, status: 'CONFIRMED', refundAskedAt: { not: null }, refundDeclinedAt: null },
+          data: { refundDeclinedAt: new Date() },
+        })
+      : { count: 0 };
+    if (!booking || !count) {
+      throw new NotFoundException('That no longer exists, or has changed. Please refresh the page.');
+    }
+    await this.tell(booking, 'refund.declined', {});
+    await this.audit(user.id, 'booking.refund-declined', bookingId);
+  }
+
   /** Emails the tickets of one booking again, for a guest who can't find them. */
   async sendTickets(user: AuthUser, bookingId: string) {
     this.requireOrganizer(user);
@@ -1451,8 +1818,49 @@ export class StoreService {
     await this.audit(user.id, 'booking.tickets', bookingId);
   }
 
+  /** Sends one guest's money back through Razorpay. */
+  async refundBooking(user: AuthUser, bookingId: string) {
+    this.requireOrganizer(user);
+    await this.requirePower(user, 'refund');
+    const booking = await this.prisma.booking.findFirst({
+      where: { id: bookingId, event: { organizerId: await this.organizerIdFor(user) } },
+      select: { status: true },
+    });
+    if (!booking || booking.status !== 'REFUND_DUE') {
+      throw new NotFoundException('That no longer exists, or has changed. Please refresh the page.');
+    }
+    const { status } = await this.payments.refundDue(bookingId);
+    await this.audit(user.id, 'booking.refund', bookingId);
+    return { status };
+  }
+
+  /**
+   * Sends back what the guests of an event are owed, a few at a time so the page gets its answer.
+   * Money paid to the team directly is left out: only they can return it.
+   */
+  async refundEvent(user: AuthUser, slug: string) {
+    this.requireOrganizer(user);
+    await this.requirePower(user, 'refund');
+    const event = await this.requireManagedEvent(user, slug);
+    const owed = {
+      eventId: event.id,
+      status: 'REFUND_DUE',
+      payments: { some: { provider: 'RAZORPAY', status: { in: ['CAPTURED', 'PARTIALLY_REFUNDED'] } }, none: { provider: 'OFFLINE' } },
+      refunds: { none: REFUND_ON_WAY.where },
+    } satisfies Prisma.BookingWhereInput;
+    const next = await this.prisma.booking.findMany({ where: owed, orderBy: { updatedAt: 'asc' }, take: 5, select: { id: true } });
+    const results = await Promise.allSettled(next.map(({ id }) => this.payments.refundDue(id)));
+    const refused = results.flatMap((result) => (result.status === 'rejected' ? [result.reason as unknown] : []));
+    for (const reason of refused) {
+      this.logger.error({ alert: 'refund_failed', eventId: event.id, reason: reason instanceof Error ? reason.message : 'Refund failed' });
+    }
+    await this.audit(user.id, 'event.refund', event.id);
+    return { sent: next.length - refused.length, failed: refused.length, left: await this.prisma.booking.count({ where: owed }) };
+  }
+
   async markRefunded(user: AuthUser, bookingId: string) {
     this.requireOrganizer(user);
+    await this.requirePower(user, 'refund');
     const booking = await this.prisma.booking.findFirst({
       where: { id: bookingId, event: { organizerId: await this.organizerIdFor(user) } },
       include: { payments: { orderBy: { createdAt: 'desc' }, take: 1, select: { provider: true } } },
@@ -1472,302 +1880,6 @@ export class StoreService {
       });
     }
     await this.audit(user.id, 'booking.refunded', bookingId);
-  }
-
-  async listStaff(user: AuthUser) {
-    this.requireAdmin(user);
-    const organizerId = await this.organizerIdFor(user);
-    const members = await this.prisma.organizerMember.findMany({
-      where: { organizerId, status: { not: 'REMOVED' } },
-      include: { user: { include: { roles: { include: { role: true } } } } },
-      orderBy: { createdAt: 'asc' },
-    });
-    const admins = await this.prisma.user.findMany({
-      where: { roles: { some: { role: { name: { in: ['ADMIN', 'SUPER_ADMIN'] } } } } },
-      include: { roles: { include: { role: true } } },
-    });
-    const rows = [
-      ...admins.map((person) => ({
-        id: person.id,
-        name: `${person.firstName} ${person.lastName}`.trim(),
-        email: person.email,
-        role: 'admin' as const,
-        active: person.status === 'ACTIVE',
-      })),
-      ...members
-        .filter((member) => !admins.some((admin) => admin.id === member.userId))
-        .map((member) => ({
-          id: member.user.id,
-          name: `${member.user.firstName} ${member.user.lastName}`.trim(),
-          email: member.user.email,
-          role: member.role === 'GATE' ? ('gate' as const) : ('organizer' as const),
-          active: member.user.status === 'ACTIVE' && member.status === 'ACTIVE',
-        })),
-    ];
-    return rows;
-  }
-
-  async addStaff(user: AuthUser, dto: StaffCreateDto) {
-    this.requireAdmin(user);
-    const organizerId = await this.organizerIdFor(user);
-    const email = dto.email.trim().toLowerCase();
-    if (await this.prisma.user.findUnique({ where: { email } })) {
-      throw new ConflictException('Someone already has that email.');
-    }
-    const password = randomBytes(12).toString('base64url');
-    const [firstName, ...rest] = dto.name.trim().split(/\s+/);
-    const roleName =
-      dto.role === 'admin'
-        ? 'ADMIN'
-        : dto.role === 'gate'
-          ? 'GATE_STAFF'
-          : 'ORGANIZER_STAFF';
-    const role = await this.prisma.role.findUniqueOrThrow({
-      where: { name: roleName },
-    });
-    const created = await this.prisma.user.create({
-      data: {
-        email,
-        passwordHash: await this.passwords.hash(password),
-        firstName: firstName || dto.name,
-        lastName: rest.join(' ') || '-',
-        status: 'ACTIVE',
-        emailVerifiedAt: new Date(),
-        roles: { create: { roleId: role.id } },
-      },
-    });
-    if (dto.role !== 'admin') {
-      await this.prisma.organizerMember.create({
-        data: {
-          organizerId,
-          userId: created.id,
-          role: dto.role === 'gate' ? 'GATE' : 'STAFF',
-          status: 'ACTIVE',
-          joinedAt: new Date(),
-        },
-      });
-    }
-    await this.audit(user.id, 'staff.add', created.id);
-    return { password };
-  }
-
-  /** Replaces a team member's forgotten password with a new random one, shown once to the admin who asked. */
-  async resetStaffPassword(actor: AuthUser, id: string) {
-    this.requireAdmin(actor);
-    if (actor.id === id) {
-      throw new BadRequestException('Change your own password on your account page.');
-    }
-    // Team members only: customers' accounts are in the same table.
-    const person = await this.prisma.user.findFirst({
-      where: {
-        id,
-        OR: [
-          { roles: { some: { role: { name: { in: ['ADMIN', 'SUPER_ADMIN'] } } } } },
-          { organizerMemberships: { some: { organizerId: await this.organizerIdFor(actor), status: { not: 'REMOVED' } } } },
-        ],
-      },
-      select: { roles: { select: { role: { select: { name: true } } } } },
-    });
-    if (!person) {
-      throw new NotFoundException('That person is not on your team.');
-    }
-    if (person.roles.some((row) => row.role.name === 'SUPER_ADMIN') && !actor.roles.includes('SUPER_ADMIN')) {
-      throw new ForbiddenException("Only a super admin can change this person's password.");
-    }
-    const password = randomBytes(12).toString('base64url');
-    await this.prisma.user.update({
-      where: { id },
-      data: { passwordHash: await this.passwords.hash(password), failedLogins: 0, lockedUntil: null },
-    });
-    await this.sessions.revokeAllForUser(id);
-    await this.audit(actor.id, 'staff.password', id);
-    return { password };
-  }
-
-  async setStaffActive(actor: AuthUser, id: string, active: boolean) {
-    this.requireAdmin(actor);
-    if (actor.id === id) {
-      throw new BadRequestException("You can't close your own account.");
-    }
-    await this.prisma.user.update({
-      where: { id },
-      data: { status: active ? 'ACTIVE' : 'DEACTIVATED' },
-    });
-    if (!active) {
-      await this.sessions.revokeAllForUser(id);
-    }
-    await this.audit(actor.id, active ? 'staff.reopen' : 'staff.close', id);
-  }
-
-  async listGateSlots(user: AuthUser, slotId?: string) {
-    this.requireGate(user);
-    const since = new Date(Date.now() - 86_400_000);
-    const slots = await this.prisma.eventSlot.findMany({
-      where: {
-        startsAt: { gt: since },
-        ...(slotId ? { id: slotId } : {}),
-        event: { status: { not: 'CANCELLED' } },
-      },
-      include: {
-        event: { include: { venue: true } },
-        bookings: {
-          where: { status: 'CONFIRMED' },
-          include: { tickets: true },
-        },
-      },
-      orderBy: { startsAt: 'asc' },
-    });
-    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-    const open = slots.filter(
-      (slot) =>
-        slot.event.status === 'PUBLISHED' ||
-        slot.bookings.some((booking) => booking.tickets.length > 0),
-    );
-    const listed = await this.listedByEvent(open.map((slot) => slot.eventId));
-    const listArrived = await this.listArrivedBySlot(open.map((slot) => slot.id));
-    return open.map((slot) => {
-      const tickets = slot.bookings.flatMap((booking) => booking.tickets);
-      const day = slot.startsAt.toLocaleDateString('en-CA', {
-        timeZone: 'Asia/Kolkata',
-      });
-      return {
-        id: slot.id,
-        title: slot.event.title,
-        venue: slot.event.venue.name,
-        startsAt: slot.startsAt,
-        today: day === today,
-        arrived: tickets.filter((ticket) => ticket.checkedInAt).length,
-        sold: tickets.length,
-        listed: listed.get(slot.eventId) ?? 0,
-        listArrived: listArrived.get(slot.id) ?? 0,
-      };
-    });
-  }
-
-  async checkIn(user: AuthUser, slotId: string, scanned: string) {
-    this.requireGate(user);
-    const code = readCode(scanned.slice(0, 200));
-    if (!/^[0-9A-HJKMNP-TV-Z]{16}$/.test(code)) {
-      return { outcome: 'unknown' as const };
-    }
-    const ticket = await this.prisma.ticket.findUnique({
-      where: { tokenHash: hashToken(code) },
-      include: {
-        booking: { include: { slot: true, event: true, items: true } },
-        ticketType: true,
-      },
-    });
-    if (!ticket) {
-      return { outcome: 'unknown' as const };
-    }
-    const result = await this.admit(user, slotId, ticket);
-    if (result.outcome === 'enter') {
-      await this.notifyGate(slotId, [result.id], true);
-    }
-    return result;
-  }
-
-  async findGuests(user: AuthUser, slotId: string, search: string) {
-    this.requireGate(user);
-    const slot = await this.requireGateSlot(slotId);
-    const typed = search.trim().toLowerCase().slice(0, 100);
-    const q = /^[+\d][\d\s()+-]*$/.test(typed) ? typed.replace(/\D/g, '') : typed;
-    const bookings = await this.prisma.booking.findMany({
-      where: {
-        slotId,
-        status: 'CONFIRMED',
-        event: { status: { not: 'CANCELLED' } },
-      },
-      include: {
-        tickets: { include: { ticketType: true }, orderBy: { position: 'asc' } },
-        items: true,
-      },
-    });
-    const settings = parseSettings(slot.event.settings);
-    const paid = bookings
-      .filter((row) => {
-        if (!q) return true;
-        const phone = (row.buyerPhone ?? '').replace(/\D/g, '');
-        return [row.code, row.buyerName, row.buyerEmail, phone]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase()
-          .includes(q);
-      })
-      .map((row) => ({
-        id: row.id,
-        code: row.code ?? '',
-        list: '',
-        name: row.buyerName ?? '',
-        extras: this.addonsOnly(row.extras, settings.donations),
-        answers: this.asAnswers(row.answers).map(({ question, value }) => ({
-          question,
-          value,
-        })),
-        tickets: row.tickets.map((ticket) => ({
-          id: ticket.id,
-          name: ticket.ticketType.name,
-          section: parseRules(ticket.ticketType.rules).section,
-          position: ticket.position,
-          at: ticket.checkedInAt?.toISOString() ?? null,
-        })),
-      }));
-    const guests = await this.prisma.listGuest.findMany({
-      where: { list: { eventId: slot.eventId, kind: 'free' } },
-      include: {
-        list: true,
-        entries: { where: { slotId } },
-      },
-    });
-    const listed = guests
-      .filter((guest) => {
-        if (!typed) return true;
-        return `${guest.name} ${guest.email} ${guest.list.name}`
-          .toLowerCase()
-          .includes(typed);
-      })
-      .map((guest) => ({
-        id: guest.id,
-        code: '',
-        list: guest.list.name,
-        name: guest.name,
-        extras: [] as { name: string; count: number }[],
-        answers: [] as { question: string; value: string }[],
-        tickets: Array.from({ length: 1 + guest.plus }, (_, index) => {
-          const place = index + 1;
-          const entry = guest.entries.find((row) => row.place === place);
-          return {
-            id: `list:${guest.id}:${place}`,
-            name: place === 1 ? 'Guest' : 'Extra person',
-            section: '',
-            position: place,
-            at: entry?.at.toISOString() ?? null,
-          };
-        }),
-      }));
-    const all = [...paid, ...listed].sort((a, b) =>
-      a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }),
-    );
-    return { more: all.length > 50, guests: all.slice(0, 50) };
-  }
-
-  async setArrived(
-    user: AuthUser,
-    slotId: string,
-    ticketIds: string[],
-    arrived: boolean,
-  ) {
-    this.requireGate(user);
-    await this.requireGateSlot(slotId);
-    const changed = await this.prisma.$transaction(async (tx) => {
-      const tickets = await this.arriveTickets(tx, user, slotId, ticketIds, arrived);
-      const people = await this.arriveListed(tx, user, slotId, ticketIds, arrived);
-      return [...tickets, ...people];
-    });
-    if (changed.length) {
-      await this.notifyGate(slotId, changed, arrived);
-    }
-    return changed;
   }
 
   async listGuestLists(user: AuthUser, eventId: string) {
@@ -1829,6 +1941,25 @@ export class StoreService {
     });
   }
 
+  /** Everyone who still has to pay for tickets the team held, or ran out of time, over every event. The first to run out leads. */
+  async unpaidHolds(user: AuthUser) {
+    this.requireOrganizer(user);
+    const open = { booking: { status: { in: [...HOLD_STATUSES, 'EXPIRED'] } } } satisfies Prisma.GuestListHoldWhereInput;
+    const lists = await this.prisma.guestList.findMany({
+      where: { kind: 'paid', event: { organizerId: await this.organizerIdFor(user), status: { not: 'CANCELLED' } }, OR: [open, { holds: { some: open } }] },
+      include: {
+        event: { select: { slug: true, title: true } },
+        booking: { include: HELD },
+        ticketType: { select: { name: true } },
+        holds: { where: open, include: { booking: { include: HELD }, ticketType: { select: { name: true } } } },
+      },
+    });
+    const site = this.customerSite();
+    return lists
+      .flatMap((list) => this.paidHolds(list, site).filter((hold) => hold.status === 'unpaid' || hold.status === 'late').map((hold) => ({ ...hold, event: list.event.title, eventId: list.event.slug })))
+      .sort((a, b) => (a.payBy ?? '').localeCompare(b.payBy ?? ''));
+  }
+
   private paidHolds(
     list: {
       id: string;
@@ -1885,6 +2016,7 @@ export class StoreService {
         quantity: hold.quantity,
         unitPrice: hold.unitPriceMinor,
         total: hold.booking?.totalMinor ?? 0,
+        fee: hold.booking?.feeMinor ?? 0, // not owed when they pay the team directly
         payHours: hold.payHours,
         payBy: hold.booking?.expiresAt?.toISOString() ?? null,
         paidAt: hold.booking?.confirmedAt?.toISOString() ?? null,
@@ -1905,7 +2037,8 @@ export class StoreService {
     }
     const change = this.readListChange(input);
     if (change.do === 'paid') {
-      return this.createPaidList(user, event, change);
+      const { id, payUrl } = await this.createPaidList(user.id, event, change);
+      return { id, payUrl };
     }
     if (change.do === 'link' || change.do === 'collect' || change.do === 'tickets' || change.do === 'cancel') {
       return this.actOnPaidList(user, event, change);
@@ -2046,7 +2179,7 @@ export class StoreService {
     return payment.provider === 'OFFLINE' ? (payment.paidBy ?? 'offline') : 'online';
   }
 
-  private paidListStatus(
+  paidListStatus(
     booking: { status: string; expiresAt: Date | null } | null,
   ): 'unpaid' | 'paid' | 'late' | 'cancelled' {
     if (!booking || ['CANCELLED', 'REFUND_DUE', 'REFUNDED'].includes(booking.status)) return 'cancelled';
@@ -2068,8 +2201,9 @@ export class StoreService {
     return (found ?? (await tx.guestList.create({ data: { eventId, name: PHONE_LIST, kind: 'paid' } }))).id;
   }
 
-  private async createPaidList(
-    user: AuthUser,
+  /** `by` is who did it, or null for the waitlist's own offers. */
+  async createPaidList(
+    by: string | null,
     event: Awaited<ReturnType<StoreService['requireManagedEvent']>>,
     change: {
       id: string;
@@ -2081,6 +2215,10 @@ export class StoreService {
       payMinutes: number;
       collect: boolean;
       paidBy: string | null;
+      /** Says why they get the link, in the email. */
+      message?: string;
+      /** Free tickets wait for the guest to say yes, as those with a price wait for the payment. */
+      ask?: boolean;
     },
   ) {
     const slot = event.slots.find((row) => row.id === change.slotId);
@@ -2094,7 +2232,7 @@ export class StoreService {
     if (slot.startsAt.getTime() <= Date.now()) {
       throw new BadRequestException('Choose a date still to come.');
     }
-    items.forEach((item) => this.assertPrice(item.unitPriceMinor));
+    items.forEach((item) => assertPrice(item.unitPriceMinor));
     const settings = parseSettings(event.settings);
     const sums = priceCart(
       items.map(({ type, quantity, unitPriceMinor }) => ({
@@ -2109,10 +2247,13 @@ export class StoreService {
       { ...settings, promos: [] },
       '',
       indiaNow(),
+      {},
+      change.collect ? NO_FEE : this.fee(),
     );
     if (sums.total > 0 && sums.total < 100) {
       throw new BadRequestException('The smallest payment is ₹1, or free.');
     }
+    assertTotal(sums.total, items.map((item) => ({ price: item.unitPriceMinor, count: item.quantity })));
     const token = randomBytes(32).toString('base64url');
     const holdUntil = new Date(Date.now() + change.payMinutes * 60_000);
     const expiresAt = holdUntil.getTime() < slot.startsAt.getTime() ? holdUntil : slot.startsAt;
@@ -2121,6 +2262,7 @@ export class StoreService {
     }
 
     const created = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM event_slots WHERE id = ${slot.id}::uuid FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM events WHERE id = ${event.id}::uuid FOR UPDATE`;
       const listId = change.id || (await this.phoneList(tx, event.id));
       const locked = await tx.$queryRaw<{ id: string; kind: string }[]>`
@@ -2136,17 +2278,15 @@ export class StoreService {
       if (n >= 2000) {
         throw new BadRequestException('A list can have 2,000 people. Start another one.');
       }
-      await tx.$queryRaw`SELECT id FROM event_slots WHERE id = ${slot.id}::uuid FOR UPDATE`;
       if (
-        !(await this.fits(
-          tx,
-          slot.id,
+        !fits(
+          await this.slotUsage(slot.id, tx),
           slot.capacity,
-          items.map(({ type, quantity }) => ({ type, count: quantity })),
-          [],
           event.ticketTypes,
-          settings,
-        ))
+          items.map(({ type, quantity }) => ({ id: type.id, count: quantity, admits: type.admits })),
+          [],
+          settings.addons,
+        )
       ) {
         throw new ConflictException('There are not enough tickets left for that.');
       }
@@ -2159,6 +2299,8 @@ export class StoreService {
           subtotalMinor: sums.total - sums.fee,
           discountMinor: sums.discount,
           feeMinor: sums.fee,
+          gstMinor: sums.gst,
+          tokenCiphertext: this.sealed(token),
           totalMinor: sums.total,
           extras: [],
           promos: [],
@@ -2205,7 +2347,7 @@ export class StoreService {
     // With a payment link, the Razorpay order opens when the guest follows it, so nothing here depends on Razorpay.
     try {
       if (created.booking.totalMinor === 0) {
-        await this.payments.confirmGuestFree(created.booking.id);
+        if (!change.ask) await this.payments.confirmGuestFree(created.booking.id);
       } else if (change.collect) {
         await this.payments.confirmStaffPaid(created.booking.id, change.paidBy);
       }
@@ -2219,17 +2361,18 @@ export class StoreService {
     }
 
     const payUrl = `${this.customerSite()}/orders/${token}`;
-    if (!change.collect && created.booking.totalMinor > 0) {
+    if (!change.collect && (created.booking.totalMinor > 0 || change.ask)) {
       await this.mail.sendPayLink({
         to: change.contactEmail,
         name: change.contactName,
         bookingId: created.booking.id,
         url: payUrl,
         payBy: expiresAt,
+        message: change.message,
       }).catch(() => undefined);
     }
-    await this.audit(user.id, 'list.paid', event.id);
-    return { id: created.hold.id, payUrl: created.booking.totalMinor > 0 && !change.collect ? payUrl : '' };
+    await this.audit(by, 'list.paid', event.id);
+    return { id: created.hold.id, bookingId: created.booking.id, payUrl: created.booking.totalMinor > 0 && !change.collect ? payUrl : '' };
   }
 
   private async actOnPaidList(
@@ -2305,346 +2448,6 @@ export class StoreService {
     }
     await this.audit(user.id, 'list.cancel', event.id);
     return { payUrl: '' };
-  }
-
-  me(user: AuthUser) {
-    return {
-      id: user.id,
-      email: user.email,
-      name: `${user.firstName} ${user.lastName}`.trim(),
-      role: this.staffRole(user),
-    };
-  }
-
-  private async admit(
-    user: AuthUser,
-    slotId: string,
-    ticket: {
-      id: string;
-      position: number;
-      status: string;
-      checkedInAt: Date | null;
-      checkedInBy: string | null;
-      booking: {
-        id: string;
-        buyerName: string | null;
-        status: string;
-        slotId: string | null;
-        event: { title: string; status: string };
-        slot: { startsAt: Date } | null;
-        items: { ticketTypeId: string; name: string }[];
-      };
-      ticketType: { name: string };
-    },
-  ) {
-    return this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM tickets WHERE id = ${ticket.id}::uuid FOR UPDATE`;
-      const current = await tx.ticket.findUniqueOrThrow({
-        where: { id: ticket.id },
-        include: {
-          booking: { include: { slot: true, event: true } },
-          ticketType: true,
-        },
-      });
-      if (
-        current.booking.status !== 'CONFIRMED' ||
-        current.booking.event.status === 'CANCELLED' ||
-        (current.status !== 'VALID' && current.status !== 'CHECKED_IN')
-      ) {
-        if (current.status === 'CHECKED_IN') {
-          // handled below
-        } else {
-          return {
-            outcome: 'cancelled' as const,
-            guest: current.booking.buyerName ?? '',
-          };
-        }
-      }
-      if (current.booking.slotId && current.booking.slotId !== slotId) {
-        return {
-          outcome: 'wrong-date' as const,
-          title: current.booking.event.title,
-          startsAt: current.booking.slot?.startsAt.toISOString() ?? '',
-        };
-      }
-      const of = await tx.ticket.count({ where: { bookingId: current.bookingId } });
-      if (current.checkedInAt || current.status === 'CHECKED_IN') {
-        const staff = current.checkedInBy
-          ? await tx.user.findUnique({ where: { id: current.checkedInBy } })
-          : null;
-        return {
-          outcome: 'used' as const,
-          guest: current.booking.buyerName ?? '',
-          ticket: current.ticketType.name,
-          at: current.checkedInAt?.toISOString() ?? '',
-          secondsAgo: current.checkedInAt
-            ? Math.max(
-                0,
-                Math.floor((Date.now() - current.checkedInAt.getTime()) / 1000),
-              )
-            : 0,
-          by: staff ? `${staff.firstName} ${staff.lastName}`.trim() : '',
-          of,
-        };
-      }
-      const updated = await tx.ticket.updateMany({
-        where: { id: current.id, status: 'VALID' },
-        data: {
-          status: 'CHECKED_IN',
-          checkedInAt: new Date(),
-          checkedInBy: user.id,
-        },
-      });
-      if (updated.count !== 1) {
-        return {
-          outcome: 'used' as const,
-          guest: current.booking.buyerName ?? '',
-          ticket: current.ticketType.name,
-          at: new Date().toISOString(),
-          secondsAgo: 0,
-          by: '',
-          of,
-        };
-      }
-      await tx.checkIn.create({
-        data: {
-          ticketId: current.id,
-          eventId: current.eventId,
-          staffUserId: user.id,
-          result: 'SUCCESS',
-        },
-      });
-      const others = await tx.ticket.findMany({
-        where: {
-          bookingId: current.bookingId,
-          id: { not: current.id },
-          checkedInAt: null,
-        },
-        orderBy: { position: 'asc' },
-        select: { id: true },
-      });
-      const settings = parseSettings(current.booking.event.settings);
-      return {
-        outcome: 'enter' as const,
-        id: current.id,
-        guest: current.booking.buyerName ?? '',
-        ticket: current.ticketType.name,
-        position: current.position,
-        of,
-        section: parseRules(current.ticketType.rules).section,
-        extras: this.addonsOnly(current.booking.extras, settings.donations),
-        others: others.map((row) => row.id),
-      };
-    });
-  }
-
-  private async listedByEvent(eventIds: string[]) {
-    const counts = new Map<string, number>();
-    if (!eventIds.length) return counts;
-    const lists = await this.prisma.guestList.findMany({
-      where: { eventId: { in: [...new Set(eventIds)] }, kind: 'free' },
-      include: { guests: { select: { plus: true } } },
-    });
-    for (const list of lists) {
-      const people = list.guests.reduce((n, guest) => n + 1 + guest.plus, 0);
-      counts.set(list.eventId, (counts.get(list.eventId) ?? 0) + people);
-    }
-    return counts;
-  }
-
-  private async listArrivedBySlot(slotIds: string[]) {
-    const counts = new Map<string, number>();
-    if (!slotIds.length) return counts;
-    const rows = await this.prisma.listEntry.groupBy({
-      by: ['slotId'],
-      where: { slotId: { in: slotIds } },
-      _count: { _all: true },
-    });
-    for (const row of rows) {
-      counts.set(row.slotId, row._count._all);
-    }
-    return counts;
-  }
-
-  private async requireGateSlot(slotId: string) {
-    const slot = await this.prisma.eventSlot.findFirst({
-      where: { id: slotId, event: { status: { not: 'CANCELLED' } } },
-      include: { event: true },
-    });
-    if (!slot) {
-      throw new NotFoundException('That date is not open');
-    }
-    return slot;
-  }
-
-  private addonsOnly(
-    extras: Prisma.JsonValue,
-    donations: { id: string }[],
-  ): { name: string; count: number }[] {
-    return this.asExtras(extras)
-      .filter((extra) => !donations.some((donation) => donation.id === extra.id))
-      .map(({ name, count }) => ({ name, count }));
-  }
-
-  private async arriveTickets(
-    tx: Prisma.TransactionClient,
-    user: AuthUser,
-    slotId: string,
-    ticketIds: string[],
-    arrived: boolean,
-  ) {
-    const ids = [...new Set(ticketIds.filter((id) => this.isUuid(id)))].sort();
-    for (const id of ids) {
-      await tx.$queryRaw`SELECT id FROM tickets WHERE id = ${id}::uuid FOR UPDATE`;
-    }
-    if (!ids.length) return [];
-    const rows = await tx.ticket.findMany({
-      where: {
-        id: { in: ids },
-        booking: {
-          slotId,
-          status: 'CONFIRMED',
-          event: { status: { not: 'CANCELLED' } },
-        },
-        status: arrived ? 'VALID' : 'CHECKED_IN',
-      },
-      select: { id: true, bookingId: true },
-    });
-    if (!rows.length) return [];
-    await tx.ticket.updateMany({
-      where: { id: { in: rows.map((row) => row.id) } },
-      data: arrived
-        ? { status: 'CHECKED_IN', checkedInAt: new Date(), checkedInBy: user.id }
-        : { status: 'VALID', checkedInAt: null, checkedInBy: null },
-    });
-    if (arrived) {
-      const tickets = await tx.ticket.findMany({
-        where: { id: { in: rows.map((row) => row.id) } },
-        select: { id: true, eventId: true },
-      });
-      await tx.checkIn.createMany({
-        data: tickets.map((ticket) => ({
-          ticketId: ticket.id,
-          eventId: ticket.eventId,
-          staffUserId: user.id,
-          result: 'SUCCESS' as const,
-        })),
-      });
-    } else {
-      await tx.checkIn.deleteMany({
-        where: { ticketId: { in: rows.map((row) => row.id) }, result: 'SUCCESS' },
-      });
-      const byBooking = new Map<string, number>();
-      for (const row of rows) {
-        byBooking.set(row.bookingId, (byBooking.get(row.bookingId) ?? 0) + 1);
-      }
-      for (const [bookingId, count] of byBooking) {
-        await tx.auditLog.create({
-          data: {
-            actorUserId: user.id,
-            action: 'ticket.undo',
-            resourceType: 'store',
-            resourceId: bookingId,
-            metadata: { tickets: count },
-          },
-        });
-      }
-    }
-    return rows.map((row) => row.id);
-  }
-
-  private async arriveListed(
-    tx: Prisma.TransactionClient,
-    user: AuthUser,
-    slotId: string,
-    ticketIds: string[],
-    arrived: boolean,
-  ) {
-    const asked = ticketIds
-      .map((id) => /^list:([0-9a-f-]{36}):(\d{1,2})$/i.exec(id))
-      .filter((match): match is RegExpExecArray => match !== null)
-      .map((match) => ({ guestId: match[1], place: Number(match[2]) }));
-    const guestIds = [...new Set(asked.map((row) => row.guestId))].sort();
-    for (const id of guestIds) {
-      await tx.$queryRaw`SELECT id FROM list_guests WHERE id = ${id}::uuid FOR UPDATE`;
-    }
-    if (!asked.length) return [];
-    const guests = await tx.listGuest.findMany({
-      where: {
-        id: { in: guestIds },
-        list: { event: { slots: { some: { id: slotId } }, status: { not: 'CANCELLED' } } },
-      },
-    });
-    const byId = new Map(guests.map((guest) => [guest.id, guest]));
-    const changed: string[] = [];
-    const undone = new Map<string, number>();
-    const ordered = [...asked].sort(
-      (a, b) => a.guestId.localeCompare(b.guestId) || a.place - b.place,
-    );
-    for (const row of ordered) {
-      const guest = byId.get(row.guestId);
-      if (!guest || row.place < 1 || row.place > 1 + guest.plus) continue;
-      const id = `list:${guest.id}:${row.place}`;
-      if (arrived) {
-        try {
-          await tx.listEntry.create({
-            data: {
-              guestId: guest.id,
-              slotId,
-              place: row.place,
-              staffUserId: user.id,
-            },
-          });
-          changed.push(id);
-        } catch (error) {
-          if (!this.isUnique(error)) throw error;
-        }
-      } else {
-        const gone = await tx.listEntry.deleteMany({
-          where: { guestId: guest.id, slotId, place: row.place },
-        });
-        if (gone.count) {
-          changed.push(id);
-          undone.set(guest.id, (undone.get(guest.id) ?? 0) + 1);
-        }
-      }
-    }
-    for (const [guestId, people] of undone) {
-      await tx.auditLog.create({
-        data: {
-          actorUserId: user.id,
-          action: 'list.undo',
-          resourceType: 'store',
-          resourceId: guestId,
-          metadata: { people },
-        },
-      });
-    }
-    return changed;
-  }
-
-  private async notifyGate(slotId: string, tickets: string[], arrived: boolean) {
-    const counts = (await this.prisma.eventSlot.findUnique({
-      where: { id: slotId },
-      include: {
-        event: true,
-        bookings: { where: { status: 'CONFIRMED' }, include: { tickets: true } },
-      },
-    })) ?? null;
-    if (!counts) return;
-    const ticketsIn = counts.bookings.flatMap((booking) => booking.tickets);
-    const listed = await this.listedByEvent([counts.eventId]);
-    const listArrived = await this.listArrivedBySlot([slotId]);
-    await this.live.publish(slotId, [
-      {
-        type: 'count',
-        arrived: ticketsIn.filter((ticket) => ticket.checkedInAt).length,
-        sold: ticketsIn.length,
-        listed: listed.get(counts.eventId) ?? 0,
-        listArrived: listArrived.get(slotId) ?? 0,
-      },
-      { type: 'arrivals', tickets, arrived },
-    ]);
   }
 
   private async writeFirstLists(
@@ -2724,10 +2527,13 @@ export class StoreService {
     throw error;
   }
 
-  private isUuid(value: string) {
-    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-      value,
-    );
+  /** Says what is wrong when a date or name is there already, instead of failing. */
+  private async unlessTaken<T>(write: Promise<T>, message: string): Promise<T> {
+    try {
+      return await write;
+    } catch (error) {
+      throw this.isUnique(error) ? new ConflictException(message) : error;
+    }
   }
 
   private isUnique(error: unknown) {
@@ -2948,12 +2754,15 @@ export class StoreService {
     }
     const left = await this.promosLeft(event.id, settings.promos);
     const slots = [];
+    const used = await usageOf(this.prisma, event.slots.map((slot) => slot.id));
     for (const slot of event.slots) {
-      const usage = await this.slotUsage(slot.id);
+      const usage = used(slot.id);
+      const kept = await this.keptForWaitlist(slot, event.ticketTypes, settings, this.prisma, usage);
       slots.push({
         id: slot.id,
         startsAt: slot.startsAt.toISOString(),
-        left: Math.max(0, slot.capacity - usage.peoplePaid - usage.peopleHeld),
+        left: kept.length === event.ticketTypes.length ? 0 : Math.max(0, slot.capacity - usage.peoplePaid - usage.peopleHeld),
+        kept, // tickets that go to the waitlist first
         sold: usage.soldByType,
         extras: usage.extras,
       });
@@ -2963,7 +2772,11 @@ export class StoreService {
       ...base,
       settings: {
         ...publicSettings(settings),
-        promos: publicSettings(settings).promos.filter((promo) => left[promo.id] !== 0),
+        fee: this.fee(),
+        // The limit a guest sees is what is left of it, so the page prices as the order will.
+        promos: publicSettings(settings)
+          .promos.filter((promo) => left[promo.id] !== 0)
+          .map((promo) => ({ ...promo, limit: left[promo.id] ?? null })),
       },
       codes: settings.promos.some((promo) => promo.kind === 'code'),
       slots,
@@ -2984,128 +2797,7 @@ export class StoreService {
   }
 
   private async slotUsage(slotId: string, tx: Prisma.TransactionClient | PrismaService = this.prisma) {
-    const bookings = await tx.booking.findMany({
-      where: {
-        slotId,
-        OR: [
-          { status: 'CONFIRMED' },
-          {
-            status: { in: [...HOLD_STATUSES] },
-            expiresAt: { gt: new Date() },
-          },
-        ],
-      },
-      include: { items: true },
-    });
-    const soldByType: Record<string, number> = {};
-    const extras: Record<string, number> = {};
-    let peoplePaid = 0;
-    let peopleHeld = 0;
-    let revenue = 0;
-    for (const booking of bookings) {
-      const people = booking.items.reduce(
-        (n, item) => n + item.quantity * item.admits,
-        0,
-      );
-      if (booking.status === 'CONFIRMED') {
-        peoplePaid += people;
-        revenue += booking.totalMinor - booking.feeMinor;
-      } else {
-        peopleHeld += people;
-      }
-      for (const item of booking.items) {
-        soldByType[item.ticketTypeId] =
-          (soldByType[item.ticketTypeId] ?? 0) + item.quantity;
-      }
-      for (const extra of this.asExtras(booking.extras)) {
-        extras[extra.id] = (extras[extra.id] ?? 0) + extra.count;
-      }
-    }
-    return { peoplePaid, peopleHeld, revenue, soldByType, extras };
-  }
-
-  private async fits(
-    tx: Prisma.TransactionClient,
-    slotId: string,
-    capacity: number,
-    lines: { type: { id: string; admits: number; quantity: number | null }; count: number }[],
-    extras: Sums['extras'],
-    types: TicketRow[],
-    settings: Settings,
-  ) {
-    const live = await tx.booking.findMany({
-      where: {
-        slotId,
-        OR: [
-          { status: 'CONFIRMED' },
-          {
-            status: { in: [...HOLD_STATUSES] },
-            expiresAt: { gt: new Date() },
-          },
-        ],
-      },
-      include: { items: true },
-    });
-    const usedPeople = live.reduce(
-      (sum, row) =>
-        sum + row.items.reduce((n, item) => n + item.quantity * item.admits, 0),
-      0,
-    );
-    const needPeople = lines.reduce(
-      (sum, line) => sum + line.count * line.type.admits,
-      0,
-    );
-    if (usedPeople + needPeople > capacity) {
-      return false;
-    }
-    const usedExtras: Record<string, number> = {};
-    for (const booking of live) {
-      for (const extra of this.asExtras(booking.extras)) {
-        usedExtras[extra.id] = (usedExtras[extra.id] ?? 0) + extra.count;
-      }
-    }
-    if (
-      extras.some((extra) => {
-        const addon = settings.addons.find((row) => row.id === extra.id);
-        return addon && (usedExtras[extra.id] ?? 0) + extra.count > addon.quantity;
-      })
-    ) {
-      return false;
-    }
-    const parsed = types.map((type) => ({ ...type, rules: parseRules(type.rules) }));
-    return lines.every((line) => {
-      if (line.type.quantity != null) {
-        const used = live.reduce(
-          (sum, row) =>
-            sum +
-            row.items
-              .filter((item) => item.ticketTypeId === line.type.id)
-              .reduce((n, item) => n + item.quantity, 0),
-          0,
-        );
-        if (used + line.count > line.type.quantity) {
-          return false;
-        }
-      }
-      const rules = parsed.find((type) => type.id === line.type.id)?.rules;
-      if (!rules?.section || rules.places === null) {
-        return true;
-      }
-      const mates = parsed.filter((type) => type.rules.section === rules.section).map((type) => type.id);
-      const inSection =
-        live.reduce(
-          (n, row) =>
-            n +
-            row.items
-              .filter((item) => mates.includes(item.ticketTypeId))
-              .reduce((sum, item) => sum + item.quantity * item.admits, 0),
-          0,
-        ) +
-        lines
-          .filter((item) => mates.includes(item.type.id))
-          .reduce((n, item) => n + item.count * item.type.admits, 0);
-      return inSection <= rules.places;
-    });
+    return (await usageOf(tx, [slotId]))(slotId);
   }
 
   private async promosLeft(
@@ -3117,25 +2809,11 @@ export class StoreService {
     if (!limited.length) {
       return {};
     }
-    const bookings = await tx.booking.findMany({
-      where: {
-        eventId,
-        OR: [
-          { status: 'CONFIRMED' },
-          {
-            status: { in: [...HOLD_STATUSES] },
-            expiresAt: { gt: new Date() },
-          },
-        ],
-      },
-      select: { promos: true },
-    });
-    const used: Record<string, number> = {};
-    for (const booking of bookings) {
-      for (const promo of this.asPromos(booking.promos)) {
-        used[promo.id] = (used[promo.id] ?? 0) + promo.tickets;
-      }
-    }
+    const rows = await tx.$queryRaw<{ id: string; tickets: number }[]>`
+      SELECT p->>'id' AS id, sum((p->>'tickets')::int)::int AS tickets
+      FROM bookings b, jsonb_array_elements(CASE WHEN jsonb_typeof(b.promos) = 'array' THEN b.promos ELSE '[]' END) p
+      WHERE b.event_id = ${eventId}::uuid AND ${takesPlaces()} GROUP BY 1`;
+    const used = Object.fromEntries(rows.map((row) => [row.id, row.tickets]));
     return Object.fromEntries(
       limited.map((promo) => [promo.id, Math.max(0, (promo.limit ?? 0) - (used[promo.id] ?? 0))]),
     );
@@ -3220,6 +2898,7 @@ export class StoreService {
         imageAlt: booking.event.imageAlt || booking.event.title,
         startsAt: startsAt.toISOString(),
         cancelled: booking.event.status === 'CANCELLED',
+        duration: booking.event.duration,
       },
       items: booking.items.map((item) => ({
         name: item.name,
@@ -3244,6 +2923,7 @@ export class StoreService {
         formNote: settings.formNote,
         refundDays: settings.refundDays,
         gstin: settings.gstin,
+        gstMode: settings.gstMode,
         organizer: settings.organizer,
         notes: paid
           ? [
@@ -3273,6 +2953,10 @@ export class StoreService {
             orderId: booking.payments[0].providerOrderId,
           }
         : null,
+      refund: {
+        until: booking.refundAskedAt ? null : (this.refundUntil(booking)?.toISOString() ?? null),
+        state: !booking.refundAskedAt ? '' : booking.refundDeclinedAt ? 'declined' : 'asked',
+      },
       paymentsOpen: this.paymentsOpen(),
     };
   }
@@ -3300,17 +2984,14 @@ export class StoreService {
   }
 
   private parseIst(value: string) {
-    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) {
-      return new Date(`${value}:00+05:30`);
-    }
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) {
+    const date = new Date(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value) ? `${value}:00+05:30` : value);
+    if (Number.isNaN(date.getTime()) || !isDay(value.slice(0, 10))) {
       throw new BadRequestException('Choose a date and time');
     }
     return date;
   }
 
-  private async requireManagedEvent(user: AuthUser, slug: string) {
+  async requireManagedEvent(user: AuthUser, slug: string) {
     const organizerId = await this.organizerIdFor(user);
     const event = await this.prisma.event.findFirst({
       where: {
@@ -3331,12 +3012,14 @@ export class StoreService {
   }
 
   private async ensureCategory(name: string) {
-    const slug = slugify(name);
-    return this.prisma.eventCategory.upsert({
-      where: { slug },
-      update: { name: name.trim() },
-      create: { name: name.trim(), slug },
-    });
+    const typed = name.trim();
+    const key = typed.normalize().toLowerCase();
+    const slug = slugify(typed);
+    // "संगीत" and "భోజనం" have no Latin letters, so both have the same slug. A category with another name is never taken over: it gets its own.
+    const same = (row: { name: string }) => row.name.normalize().toLowerCase() === key;
+    const save = (at: string) => this.prisma.eventCategory.upsert({ where: { slug: at }, update: {}, create: { name: typed, slug: at } });
+    const found = await save(slug);
+    return same(found) ? found : save(`${slug.slice(0, 60)}-${createHash('sha256').update(key).digest('hex').slice(0, 12)}`);
   }
 
   private async ensureVenue(organizerId: string, name: string) {
@@ -3351,7 +3034,7 @@ export class StoreService {
         organizerId,
         name: name.trim(),
         addressLine1: name.trim(),
-        city: 'Hyderabad',
+        city: name.includes(',') ? name.split(',').at(-1)!.trim() : '', // nobody is asked for it
         country: 'IN',
       },
     });
@@ -3375,17 +3058,6 @@ export class StoreService {
     return image.id;
   }
 
-  private async audit(actorUserId: string, action: string, resourceId: string) {
-    await this.prisma.auditLog.create({
-      data: {
-        actorUserId,
-        action,
-        resourceType: 'store',
-        resourceId,
-      },
-    });
-  }
-
   private async freeSlug(title: string, secret = false) {
     const base = slugify(title).slice(0, 60) || 'event';
     if (secret) {
@@ -3395,54 +3067,6 @@ export class StoreService {
       return base;
     }
     return `${base}-${randomBytes(2).toString('hex')}`;
-  }
-
-  private assertPrice(price: number) {
-    if (price !== 0 && price < 100) {
-      throw new BadRequestException('The price must be at least ₹1, or free');
-    }
-  }
-
-  private asExtras(value: Prisma.JsonValue): Sums['extras'] {
-    return Array.isArray(value)
-      ? value.flatMap((item) => {
-          if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
-          const row = item as Record<string, unknown>;
-          return typeof row.id === 'string' &&
-            typeof row.name === 'string' &&
-            typeof row.price === 'number' &&
-            typeof row.count === 'number'
-            ? [{ id: row.id, name: row.name, price: row.price, count: row.count }]
-            : [];
-        })
-      : [];
-  }
-
-  private asAnswers(value: Prisma.JsonValue): Answer[] {
-    return Array.isArray(value)
-      ? value.flatMap((item) => {
-          if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
-          const row = item as Record<string, unknown>;
-          return typeof row.id === 'string' &&
-            typeof row.n === 'number' &&
-            typeof row.question === 'string' &&
-            typeof row.value === 'string'
-            ? [{ id: row.id, n: row.n, question: row.question, value: row.value }]
-            : [];
-        })
-      : [];
-  }
-
-  private asPromos(value: Prisma.JsonValue): { id: string; tickets: number }[] {
-    return Array.isArray(value)
-      ? value.flatMap((item) => {
-          if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
-          const row = item as Record<string, unknown>;
-          return typeof row.id === 'string' && typeof row.tickets === 'number'
-            ? [{ id: row.id, tickets: row.tickets }]
-            : [];
-        })
-      : [];
   }
 
   private readBuilt(input: unknown) {
@@ -3467,6 +3091,7 @@ export class StoreService {
     }
     return {
       id: typeof row.id === 'string' && row.id ? row.id : null,
+      version: typeof row.version === 'string' ? row.version : '',
       liveAt: typeof row.liveAt === 'string' ? row.liveAt : '',
       capacity,
       startsAt,
@@ -3497,7 +3122,7 @@ export class StoreService {
         if (!name || !Number.isInteger(price) || !Number.isInteger(admits) || admits < 1 || admits > 20) {
           throw new BadRequestException('Please check the tickets.');
         }
-        if (quantity !== null && (!Number.isInteger(quantity) || quantity < 0)) {
+        if (quantity !== null && (!Number.isInteger(quantity) || quantity < 0 || quantity > 100_000)) {
           throw new BadRequestException('Please check the tickets.');
         }
         return {

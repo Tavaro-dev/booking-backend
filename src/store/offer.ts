@@ -1,5 +1,6 @@
 /** Dashboard event settings, ticket rules, and cart pricing. Server is authoritative. */
 import { createHash } from 'node:crypto';
+import { isDay } from './checks.js';
 
 export const MAX_TICKETS = 10;
 export const HOLD_MINUTES = 10;
@@ -95,12 +96,26 @@ export type Settings = {
   addons: Addon[];
   donations: Donation[];
   promos: Promo[];
+  waitlist: WaitRules;
+};
+
+/** When people can wait for a sold-out ticket. `on`: the keys of the tickets with their own list, or null for one list once the date is full. */
+export type WaitRules = {
+  open: boolean;
+  on: string[] | null;
+  auto: boolean;
+  minutes: number;
+  most: number | null;
+  each: number;
+  phone: boolean;
+  joined: string;
+  offered: string;
 };
 
 export type Answer = { id: string; n: number; question: string; value: string };
 export type Chosen = { id: string; count: number; amount?: number };
 export type Sums = {
-  lines: { id: string; price: number; discount: number; promo: string }[];
+  lines: { id: string; price: number; discount: number; promo: string; /** How many of the tickets it is taken off. */ covers: number }[];
   extras: { id: string; name: string; price: number; count: number }[];
   discount: number;
   fee: number;
@@ -232,6 +247,22 @@ export function parseSettings(value: unknown): Settings {
         to: str(p.to),
       };
     }),
+    waitlist: parseWait(row.waitlist),
+  };
+}
+
+export function parseWait(value: unknown): WaitRules {
+  const w = asRecord(value);
+  return {
+    open: bool(w.open),
+    on: Array.isArray(w.on) ? w.on.filter((c): c is string => typeof c === 'string') : null,
+    auto: bool(w.auto, true),
+    minutes: Math.min(10_080, Math.max(15, Math.round(num(w.minutes, 180)))),
+    most: typeof w.most === 'number' && w.most >= 1 ? Math.floor(w.most) : null,
+    each: Math.min(MAX_TICKETS, Math.max(1, Math.floor(num(w.each, 1)))),
+    phone: bool(w.phone),
+    joined: str(w.joined).slice(0, 500),
+    offered: str(w.offered).slice(0, 500),
   };
 }
 
@@ -244,6 +275,7 @@ export const publicSettings = (s: Settings): Settings => ({
   promos: s.promos
     .filter((p) => p.kind !== 'code')
     .map((p) => ({ ...p, name: '', limit: null })),
+  waitlist: { ...s.waitlist, joined: '', offered: '' },
 });
 
 export const indiaNow = () =>
@@ -252,7 +284,12 @@ export const indiaNow = () =>
 export const saleState = (x: { from: string; to: string }, now: string) =>
   x.from && x.from > now ? 'later' : x.to && x.to <= now ? 'ended' : 'live';
 
-const feeOn = (amount: number) => Math.round(amount * 0.02 * 1.18);
+/** The booking fee and the GST on it, in percent. */
+export type FeeRate = { percent: number; gst: number };
+export const FEE: FeeRate = { percent: 2, gst: 18 };
+/** Money the team takes themselves never passes through Razorpay, so it has no fee. */
+export const NO_FEE: FeeRate = { percent: 0, gst: 0 };
+const feeOn = (amount: number, rate: FeeRate) => Math.round(amount * (rate.percent / 100) * (1 + rate.gst / 100));
 
 function off(p: Promo, price: number, count: number): number {
   if (p.kind === 'bxgy') {
@@ -295,6 +332,7 @@ export function priceCart(
   code: string,
   now: string,
   left: Record<string, number> = {},
+  rate: FeeRate = FEE,
 ): Sums {
   const room = { ...left };
   const usable = s.promos.filter(
@@ -310,23 +348,29 @@ export function priceCart(
         price: Math.max(t.price, t.amount ?? t.price),
         discount: 0,
         promo: '',
+        covers: 0,
       };
     }
     const best = usable
       .filter(
         (p) =>
           (!p.on || p.on.includes(t.rules.key)) &&
-          t.count <= (room[p.id] ?? Infinity),
+          (room[p.id] ?? Infinity) > 0,
       )
-      .map((p) => ({ id: p.id, off: off(p, t.price, t.count) }))
+      // An offer with fewer uses left than tickets is taken off as many as it still covers.
+      .map((p) => {
+        const covers = Math.min(t.count, room[p.id] ?? Infinity);
+        return { id: p.id, covers, off: off(p, t.price, covers) };
+      })
       .filter((x) => x.off > 0)
       .sort((a, b) => b.off - a.off)[0];
-    if (best && best.id in room) room[best.id] -= t.count;
+    if (best && best.id in room) room[best.id] -= best.covers;
     return {
       id: t.id,
       price: t.price,
       discount: best?.off ?? 0,
       promo: best?.id ?? '',
+      covers: best?.covers ?? 0,
     };
   });
   const extras = chosen
@@ -359,7 +403,7 @@ export function priceCart(
       tickets[i].rules.fee ? n + (s.gstMode === 'add' ? gstEach[i] : 0) : 0,
     ),
   );
-  const fee = feeOn(base + (tickets.some((t) => t.rules.fee) ? added : 0));
+  const fee = feeOn(base + (tickets.some((t) => t.rules.fee) ? added : 0), rate);
   return {
     lines,
     extras,
@@ -392,7 +436,7 @@ export function readAnswers(
 ): Answer[] | string {
   const out: Answer[] = [];
   for (const { q, n } of listAsked) {
-    const value = given.find((a) => a.id === q.id && a.n === n)?.value ?? '';
+    const value = given.find((a) => a.id === q.id && a.n === n)?.value.trim() ?? '';
     if (!value) {
       if (q.required) return `Please answer: ${q.text}`;
       continue;
@@ -412,7 +456,7 @@ export function readAnswers(
     if (q.kind === 'number' && !Number.isFinite(Number(value))) {
       return `Please enter a number: ${q.text}`;
     }
-    if (q.kind === 'date' && !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    if (q.kind === 'date' && !isDay(value)) {
       return `Please choose a date: ${q.text}`;
     }
     out.push({ id: q.id, n, question: q.text, value: picked.join(', ') });

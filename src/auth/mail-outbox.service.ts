@@ -12,6 +12,7 @@ export type OutboxMessage = {
 @Injectable()
 export class MailOutboxService {
   private readonly logger = new Logger(MailOutboxService.name);
+  /** Only filled in tests: these hold codes that open an account. */
   private readonly messages: OutboxMessage[] = [];
 
   constructor(
@@ -21,8 +22,6 @@ export class MailOutboxService {
   ) {}
 
   async enqueue(userId: string, message: OutboxMessage): Promise<void> {
-    this.messages.push(message);
-
     await this.prisma.notification.create({
       data: {
         userId,
@@ -40,7 +39,9 @@ export class MailOutboxService {
   }
 
   async deliver(userId: string, message: OutboxMessage): Promise<void> {
-    this.messages.push(message);
+    if (this.config.get<string>('NODE_ENV') === 'test') {
+      this.messages.push(message);
+    }
     try {
       await this.mail.sendAuth(message);
     } catch (error) {

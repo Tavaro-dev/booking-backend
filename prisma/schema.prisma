@@ -142,6 +142,7 @@ enum NotificationStatus {
 enum AuthTokenType {
   EMAIL_VERIFICATION
   PASSWORD_RESET
+  LOGIN_CODE
 }
 
 // ---------------------------------------------------------------------------
@@ -176,6 +177,7 @@ model User {
   sessions              AuthSession[]
   authTokens            AuthToken[]
   listEntries           ListEntry[]            @relation("ListEntryStaff")
+  eventDrafts EventDraft[]
 
   @@index([status])
   @@map("users")
@@ -210,6 +212,9 @@ model AuthToken {
   tokenHash  String        @unique @map("token_hash")
   expiresAt  DateTime      @map("expires_at") @db.Timestamptz(6)
   consumedAt DateTime?     @map("consumed_at") @db.Timestamptz(6)
+  /// The emailed sign-in code, and how often one was tried.
+  codeHash   String?       @map("code_hash")
+  tries      Int           @default(0)
   createdAt  DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -291,6 +296,8 @@ model Organizer {
   coupons      Coupon[]
   settlements  Settlement[]
   customerNotes CustomerNote[]
+  settings      OrganizerSettings?
+  drafts        EventDraft[]
 
   @@index([ownerUserId])
   @@index([status])
@@ -305,6 +312,8 @@ model OrganizerMember {
   status      OrganizerMemberStatus  @default(INVITED)
   invitedAt   DateTime               @default(now()) @map("invited_at") @db.Timestamptz(6)
   joinedAt    DateTime?              @map("joined_at") @db.Timestamptz(6)
+  /// What an admin switched off for them: cancel, refund, export.
+  blockedPowers String[]             @default([]) @map("blocked_powers")
   createdAt   DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt   DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
 
@@ -383,6 +392,7 @@ model EventSlot {
   listEntries ListEntry[]
   guestLists  GuestList[]
   guestListHolds GuestListHold[]
+  waitlist    WaitlistEntry[]
 
   @@unique([eventId, startsAt])
   @@index([eventId, startsAt])
@@ -438,6 +448,7 @@ model Event {
   checkIns    CheckIn[]
   coupons     Coupon[]
   guestLists  GuestList[]
+  waitlist    WaitlistEntry[]
 
   @@index([organizerId, status])
   @@index([status, startsAt])
@@ -471,6 +482,7 @@ model TicketType {
   tickets      Ticket[]
   guestLists   GuestList[]
   guestListHolds GuestListHold[]
+  waitlist     WaitlistEntry[]
 
   @@unique([eventId, name])
   @@index([eventId])
@@ -544,7 +556,16 @@ model Booking {
   buyerState     String?       @map("buyer_state")
   buyerPostal    String?       @map("buyer_postal")
   holdIp         String?       @map("hold_ip")
+  /// Whether the guest asked for news and offers. Null when they were never asked.
+  wantsNews      Boolean?      @map("wants_news")
   feeMinor       Int           @default(0) @map("fee_minor")
+  /// The GST in the total, whether it was added to the price or already in it.
+  gstMinor       Int           @default(0) @map("gst_minor")
+  /// The guest's own link, readable only with the server's secret, so an email can carry it.
+  tokenCiphertext String?      @map("token_ciphertext")
+  refundAskedAt  DateTime?     @map("refund_asked_at") @db.Timestamptz(6)
+  refundNote     String?       @map("refund_note")
+  refundDeclinedAt DateTime?   @map("refund_declined_at") @db.Timestamptz(6)
   extras         Json          @default("[]")
   promos         Json          @default("[]")
   answers        Json          @default("[]")
@@ -567,6 +588,7 @@ model Booking {
   settlementLines SettlementLine[]
   guestList    GuestList?
   guestListHold GuestListHold?
+  waitlistEntry WaitlistEntry?
 
   @@index([userId, createdAt])
   @@index([eventId, status])
@@ -731,7 +753,9 @@ model Settlement {
 model SettlementLine {
   id               String   @id @default(uuid(7)) @db.Uuid
   settlementId     String   @map("settlement_id") @db.Uuid
-  bookingId        String   @unique @map("booking_id") @db.Uuid
+  bookingId        String   @map("booking_id") @db.Uuid
+  /// Takes back what was refunded after the payout. Only one other line of a booking can exist (a partial unique index).
+  adjustment       Boolean  @default(false)
   grossMinor       Int      @map("gross_minor")
   refundMinor      Int      @map("refund_minor")
   commissionMinor  Int      @map("commission_minor")
@@ -742,6 +766,7 @@ model SettlementLine {
   booking    Booking    @relation(fields: [bookingId], references: [id], onDelete: Restrict)
 
   @@index([settlementId])
+  @@index([bookingId])
   @@map("settlement_lines")
 }
 
@@ -946,10 +971,70 @@ model CustomerNote {
   /// The customer's email, or their phone or booking id when they gave none.
   customer    String
   note        String
+  labels      String[] @default([])
   updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   organizer Organizer @relation(fields: [organizerId], references: [id], onDelete: Cascade)
 
   @@id([organizerId, customer])
   @@map("customer_notes")
+}
+
+/// What the team sets once for every event: business details, organizer profiles, refunds and GST.
+model OrganizerSettings {
+  organizerId String   @id @map("organizer_id") @db.Uuid
+  data        Json     @default("{}")
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organizer Organizer @relation(fields: [organizerId], references: [id], onDelete: Cascade)
+
+  @@map("organizer_settings")
+}
+
+/// An event still being written in the builder, or changes to one that were not sent yet.
+model EventDraft {
+  id          String   @id @default(uuid(7)) @db.Uuid
+  organizerId String   @map("organizer_id") @db.Uuid
+  /// The event it was published as.
+  site        String?
+  data        Json
+  /// The photo, as a data address. Apart from `data`, so lists and small changes don't carry it.
+  cover       String   @default("")
+  /// Goes up with each save, so two people never write over each other.
+  version     Int      @default(1)
+  updatedById String?  @map("updated_by_id") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organizer Organizer @relation(fields: [organizerId], references: [id], onDelete: Cascade)
+  updatedBy User?     @relation(fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@index([organizerId, updatedAt])
+  @@index([organizerId, site])
+  @@map("event_drafts")
+}
+
+/// Someone waiting for a sold-out ticket. An offer is a held booking with a payment link.
+model WaitlistEntry {
+  id           String    @id @default(uuid(7)) @db.Uuid
+  eventId      String    @map("event_id") @db.Uuid
+  slotId       String    @map("slot_id") @db.Uuid
+  ticketTypeId String    @map("ticket_type_id") @db.Uuid
+  name         String
+  email        String
+  phone        String    @default("")
+  quantity     Int
+  offeredAt    DateTime? @map("offered_at") @db.Timestamptz(6)
+  bookingId    String?   @unique @map("booking_id") @db.Uuid
+  removedAt    DateTime? @map("removed_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  event      Event      @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  slot       EventSlot  @relation(fields: [slotId], references: [id], onDelete: Cascade)
+  ticketType TicketType @relation(fields: [ticketTypeId], references: [id], onDelete: Cascade)
+  booking    Booking?   @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+
+  @@index([slotId, createdAt])
+  @@index([eventId, createdAt])
+  @@map("waitlist_entries")
 }

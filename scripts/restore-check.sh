@@ -1,59 +1,51 @@
 #!/usr/bin/env bash
+# Proves that a backup can be opened: restores it into a scratch database, looks inside, and drops that again. Never touches the live one.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DATABASE_URL="${DATABASE_URL:-postgresql://booking:booking@localhost:5432/booking}"
 SCRATCH_DB="${RESTORE_SCRATCH_DB:-booking_restore_check}"
-DUMP_FILE="${1:-}"
+OUT_DIR="${BACKUP_DIR:-$ROOT/backups}"
+FILE="${1:-$(ls -1t "$OUT_DIR"/booking-*.dump "$OUT_DIR"/booking-*.dump.enc 2>/dev/null | head -n 1 || true)}"
 
-if [[ -z "$DUMP_FILE" ]]; then
-  DUMP_FILE="$(ls -1t "$ROOT/backups"/booking-*.dump 2>/dev/null | head -n 1 || true)"
+if [[ -z "$FILE" || ! -f "$FILE" ]]; then
+  echo "No backup found. Run scripts/backup.sh first." >&2
+  exit 1
 fi
+[[ "$SCRATCH_DB" =~ ^[a-z_][a-z0-9_]*$ ]] || { echo "RESTORE_SCRATCH_DB must be a plain name." >&2; exit 1; }
 
-if [[ -z "$DUMP_FILE" || ! -f "$DUMP_FILE" ]]; then
-  echo "No dump file found. Run scripts/backup.sh first." >&2
+LIVE_URL="$(node "$ROOT/scripts/db-url.mjs" "$DATABASE_URL")"
+ADMIN_URL="$(node "$ROOT/scripts/db-url.mjs" "$DATABASE_URL" postgres)"
+SCRATCH_URL="$(node "$ROOT/scripts/db-url.mjs" "$DATABASE_URL" "$SCRATCH_DB")"
+if [[ "$LIVE_URL" == "$SCRATCH_URL" ]]; then
+  echo "RESTORE_SCRATCH_DB is the live database." >&2
   exit 1
 fi
 
-ADMIN_URL="$(python3 - "$DATABASE_URL" <<'PY'
-import sys
-from urllib.parse import urlparse, urlunparse
-parsed = urlparse(sys.argv[1])
-print(urlunparse(parsed._replace(path="/postgres")))
-PY
-)"
-SCRATCH_URL="$(python3 - "$DATABASE_URL" "$SCRATCH_DB" <<'PY'
-import sys
-from urllib.parse import urlparse, urlunparse
-parsed = urlparse(sys.argv[1])
-print(urlunparse(parsed._replace(path=f"/{sys.argv[2]}")))
-PY
-)"
+DUMP="$FILE"
+PLAIN=""
+trap 'if [[ -n "$PLAIN" ]]; then rm -f "$PLAIN"; fi' EXIT
+if [[ "$FILE" == *.enc ]]; then
+  : "${BACKUP_PASSPHRASE:?Set BACKUP_PASSPHRASE to the one the backup was made with.}"
+  export BACKUP_PASSPHRASE
+  PLAIN="$(mktemp)"
+  openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:BACKUP_PASSPHRASE -in "$FILE" -out "$PLAIN"
+  DUMP="$PLAIN"
+fi
 
-psql "$ADMIN_URL" -v ON_ERROR_STOP=1 -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$SCRATCH_DB' AND pid <> pg_backend_pid();" >/dev/null
-psql "$ADMIN_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS $SCRATCH_DB;"
-psql "$ADMIN_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE $SCRATCH_DB;"
+psql "$ADMIN_URL" -qv ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS $SCRATCH_DB WITH (FORCE)" -c "CREATE DATABASE $SCRATCH_DB"
+pg_restore --exit-on-error --no-owner --no-acl --dbname="$SCRATCH_URL" "$DUMP"
 
-pg_restore --no-owner --no-acl --dbname="$SCRATCH_URL" "$DUMP_FILE"
-
-compare() {
-  local table="$1"
-  local live scratch
-  live="$(psql "$DATABASE_URL" -Atc "SELECT COUNT(*) FROM $table")"
-  scratch="$(psql "$SCRATCH_URL" -Atc "SELECT COUNT(*) FROM $table")"
-  if [[ "$live" != "$scratch" ]]; then
-    echo "Count mismatch for $table: live=$live restore=$scratch" >&2
+# People go on booking after a backup, so the numbers may differ a little. An empty table where there should be rows may not.
+for table in users events bookings payments tickets ticket_inventories; do
+  live="$(psql "$LIVE_URL" -Atc "SELECT count(*) FROM $table")"
+  restored="$(psql "$SCRATCH_URL" -Atc "SELECT count(*) FROM $table")"
+  echo "$table live=$live restored=$restored"
+  if [[ "$live" -gt 0 && "$restored" -eq 0 ]]; then
+    echo "$table came back empty." >&2
     exit 1
   fi
-  echo "$table live=$live restore=$scratch"
-}
+done
 
-compare users
-compare events
-compare bookings
-compare payments
-compare tickets
-compare ticket_inventories
-
-psql "$ADMIN_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE $SCRATCH_DB;"
-echo "Restore check passed for $DUMP_FILE"
+psql "$ADMIN_URL" -qv ON_ERROR_STOP=1 -c "DROP DATABASE $SCRATCH_DB"
+echo "Restore check passed for $FILE"

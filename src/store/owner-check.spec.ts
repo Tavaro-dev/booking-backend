@@ -15,7 +15,7 @@ function someoneElses(status = 'CONFIRMED') {
   const prisma: Record<string, unknown> = { booking: table(), eventSlot: table(), ticketType: table(), ticketInventory: table(), bookingItem: table(), ticket: table() };
   prisma.$transaction = (work: unknown) => (typeof work === 'function' ? (work as (tx: unknown) => unknown)(prisma) : Promise.all(work as Promise<unknown>[]));
   const store = Object.create(StoreService.prototype) as StoreService;
-  Object.assign(store, { requireOrganizer: () => undefined, organizerIdFor: () => Promise.resolve('o1'), slotUsage: () => Promise.resolve({ peoplePaid: 0, peopleHeld: 0 }), audit: () => Promise.resolve(), prisma });
+  Object.assign(store, { requireOrganizer: () => undefined, requirePower: () => Promise.resolve(), organizerIdFor: () => Promise.resolve('o1'), slotUsage: () => Promise.resolve({ peoplePaid: 0, peopleHeld: 0 }), audit: () => Promise.resolve(), prisma });
   return { store, prisma, changed };
 }
 const me = { roles: ['ORGANIZER'], organizerIds: ['o1'] } as never;
@@ -24,6 +24,7 @@ describe("another organizer's records", () => {
   it.each([
     ['cancelling a booking', (s: StoreService) => s.cancelPaidBooking(me, 'x1')],
     ['marking a booking refunded', (s: StoreService) => s.markRefunded(me, 'x1'), 'REFUND_DUE'],
+    ['refunding a booking', (s: StoreService) => s.refundBooking(me, 'x1'), 'REFUND_DUE'],
     ['changing the places on a date', (s: StoreService) => s.setCapacity(me, 'x1', 10)],
     ['deleting a date', (s: StoreService) => s.deleteSlot(me, 'x1')],
     ['changing a ticket type', (s: StoreService) => s.updateTicket(me, 'x1', { name: 'A', price: 0, admits: 1 })],

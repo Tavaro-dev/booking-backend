@@ -1,4 +1,4 @@
-import { StoreService } from './store.service.js';
+import { StaffService } from './staff.service.js';
 
 const admin = { id: 'a1', roles: ['ADMIN'], organizerIds: [] };
 
@@ -7,7 +7,7 @@ function team(role: string | null) {
   const update = vi.fn().mockResolvedValue(undefined);
   const revokeAllForUser = vi.fn(() => Promise.resolve());
   const audit = vi.fn(() => Promise.resolve());
-  const store = Object.create(StoreService.prototype) as StoreService;
+  const store = Object.create(StaffService.prototype) as StaffService;
   Object.assign(store, {
     organizerIdFor: () => Promise.resolve('o1'),
     prisma: { user: { findFirst: () => Promise.resolve(role && { roles: [{ role: { name: role } }] }), update } },

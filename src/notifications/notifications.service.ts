@@ -1,3 +1,4 @@
+import { setTimeout as wait } from 'node:timers/promises';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import type { Queue } from 'bullmq';
@@ -7,6 +8,11 @@ import {
   NOTIFICATIONS_QUEUE,
   type NotificationJob,
 } from './notifications.constants.js';
+
+/** How long a request waits for Redis before it goes on without it. */
+const QUEUE_WAIT_MS = 1000;
+/** An email older than this is no longer worth sending by itself. */
+const REQUEUE_FOR_MS = 24 * 60 * 60_000;
 
 @Injectable()
 export class NotificationsService {
@@ -25,6 +31,7 @@ export class NotificationsService {
     payload: Prisma.InputJsonValue;
     forceFail?: boolean;
     attempts?: number;
+    delayMs?: number;
   }) {
     const existing = await this.prisma.notification.findUnique({
       where: { dedupeKey: input.dedupeKey },
@@ -41,7 +48,9 @@ export class NotificationsService {
           type: input.type,
           channel: 'EMAIL',
           status: 'PENDING',
-          payload: input.payload,
+          payload: input.delayMs
+            ? { ...(input.payload as Prisma.InputJsonObject), sendAt: Date.now() + input.delayMs }
+            : input.payload,
           dedupeKey: input.dedupeKey,
         },
       });
@@ -54,19 +63,69 @@ export class NotificationsService {
       throw error;
     }
 
-    await this.queue.add(
+    try {
+      await this.addJob(notification.id, input.dedupeKey, input);
+      this.logger.log({ type: input.type, dedupeKey: input.dedupeKey });
+    } catch (error) {
+      // The booking stands without Redis. The email is saved, and requeueLost puts it back in line.
+      this.logger.error({
+        alert: 'email_not_queued',
+        type: input.type,
+        dedupeKey: input.dedupeKey,
+        reason: error instanceof Error ? error.message : 'unknown',
+      });
+    }
+    return notification;
+  }
+
+  private async addJob(
+    notificationId: string,
+    dedupeKey: string,
+    more: { forceFail?: boolean; attempts?: number; delayMs?: number },
+  ) {
+    const added = this.queue.add(
       'send',
-      { notificationId: notification.id, forceFail: input.forceFail },
+      { notificationId, forceFail: more.forceFail },
       {
-        jobId: input.dedupeKey.replaceAll(':', '_'),
-        attempts: input.attempts ?? 5,
+        jobId: dedupeKey.replaceAll(':', '_'),
+        attempts: more.attempts ?? 5,
+        delay: more.delayMs,
         backoff: { type: 'exponential', delay: 1000 },
         removeOnComplete: 100,
         removeOnFail: false,
       },
     );
-    this.logger.log({ type: input.type, dedupeKey: input.dedupeKey });
-    return notification;
+    // While Redis is away BullMQ waits for it without end. A job added late does no harm: its id is the same.
+    const stop = new AbortController();
+    try {
+      await Promise.race([
+        added,
+        wait(QUEUE_WAIT_MS, undefined, { signal: stop.signal }).then(() => {
+          throw new Error('Redis did not answer');
+        }),
+      ]);
+    } finally {
+      stop.abort();
+      added.catch(() => undefined);
+    }
+  }
+
+  /** Emails that were saved but never reached the queue. One still in it, also one that failed, is not added again. */
+  async requeueLost(): Promise<void> {
+    const rows = await this.prisma.notification.findMany({
+      where: {
+        status: 'PENDING',
+        dedupeKey: { not: null },
+        createdAt: { gt: new Date(Date.now() - REQUEUE_FOR_MS), lt: new Date(Date.now() - 60_000) },
+      },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true, dedupeKey: true, payload: true },
+      take: 500, // ponytail: oldest 500 a minute; failed ones count too, so page through if that many ever pile up
+    });
+    for (const row of rows) {
+      const { sendAt } = row.payload as { sendAt?: number };
+      await this.addJob(row.id, row.dedupeKey!, { delayMs: sendAt ? Math.max(0, sendAt - Date.now()) : undefined });
+    }
   }
 
   async enqueueBooking(
@@ -81,6 +140,7 @@ export class NotificationsService {
       payload: Record<string, unknown>;
       forceFail?: boolean;
       attempts?: number;
+      delayMs?: number;
     },
   ) {
     let to = booking.buyerEmail?.trim().toLowerCase() ?? '';
@@ -111,6 +171,7 @@ export class NotificationsService {
       },
       forceFail: input.forceFail,
       attempts: input.attempts,
+      delayMs: input.delayMs,
     });
   }
 

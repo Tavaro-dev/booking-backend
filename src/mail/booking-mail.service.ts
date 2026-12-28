@@ -23,11 +23,13 @@ type BookingMail = {
   buyerName: string | null;
   buyerEmail: string | null;
   expiresAt: Date | null;
+  tokenCiphertext: string | null;
   user: { email: string; firstName: string } | null;
   event: {
     title: string;
     slug: string;
     startsAt: Date;
+    duration: string | null;
     venue: { name: string; city: string };
   };
   slot: { startsAt: Date } | null;
@@ -92,6 +94,9 @@ export class BookingMailService {
       return;
     }
     if (notification.type === 'payment.failed') {
+      if (booking && ['CONFIRMED', 'REFUND_DUE', 'REFUNDED', 'CANCELLED'].includes(booking.status)) {
+        return; // paid on a later try, or closed, while this was waiting to go
+      }
       await this.sendPaymentFailure(notification.id, to, name, booking, payload);
       return;
     }
@@ -111,6 +116,8 @@ export class BookingMailService {
       await this.sendCancelled(notification.id, to, name, booking, payload.wholeEvent === true);
     } else if (notification.type === 'refund.updated') {
       await this.sendRefund(notification.id, to, name, booking, payload);
+    } else if (notification.type === 'refund.declined') {
+      if (booking.status === 'CONFIRMED') await this.sendRefundDeclined(notification.id, to, name, booking); // else they were refunded after all
     } else if (notification.type === 'event.reminder') {
       await this.sendReminder(notification.id, to, name, booking);
     } else {
@@ -255,6 +262,7 @@ export class BookingMailService {
 
     const many = total > 1;
     const eventUrl = this.eventUrl(booking);
+    const orderUrl = this.orderUrl(booking);
     await this.send({
       key,
       to,
@@ -268,7 +276,8 @@ export class BookingMailService {
         ${para(`Hi ${name}, you're booked. ${many ? 'Each ticket has its own QR code. Show them at the gate.' : 'Show this QR code at the gate.'}`)}
         ${booking.code ? facts([['Booking', booking.code]]) : html``}
         ${rows}
-        ${eventUrl ? button('See the event', eventUrl) : html``}
+        ${orderUrl ? para('Your booking page has your receipt, and anything else you can do with your booking. Keep the link private.') : html``}
+        ${orderUrl ? button('See your booking', orderUrl) : eventUrl ? button('See the event', eventUrl) : html``}
       `,
       attachments,
     });
@@ -311,6 +320,22 @@ export class BookingMailService {
     });
   }
 
+  private async sendRefundDeclined(key: string, to: string, name: string, booking: BookingMail): Promise<void> {
+    const orderUrl = this.orderUrl(booking);
+    await this.send({
+      key,
+      to,
+      subject: `About your refund for ${booking.event.title}`,
+      face: { title: "We can't refund this booking", preview: 'Your tickets still work.', event: eventOf(booking) },
+      body: html`
+        ${para(`Hi ${name}, you asked for your money back for ${booking.event.title}. We're sorry, we can't refund this booking. Your tickets still work, so you can still come.`)}
+        ${facts(bookingFacts(booking))}
+        ${para('If you have a question about this, reply to this email or contact us below.')}
+        ${orderUrl ? button('See your booking', orderUrl) : html``}
+      `,
+    });
+  }
+
   private async sendReminder(key: string, to: string, name: string, booking: BookingMail): Promise<void> {
     const eventUrl = this.eventUrl(booking);
     await this.send({
@@ -329,6 +354,13 @@ export class BookingMailService {
   private eventUrl(booking: BookingMail): string {
     const site = this.siteUrl();
     return site ? `${site.replace(/\/$/, '')}/events/${booking.event.slug}` : '';
+  }
+
+  /** The guest's own page. Empty for a booking from before its link was kept. */
+  private orderUrl(booking: BookingMail): string {
+    const site = this.siteUrl();
+    if (!site || !booking.tokenCiphertext) return '';
+    return `${site.replace(/\/$/, '')}/orders/${decryptTicketToken(booking.tokenCiphertext, this.config.getOrThrow<string>('TICKET_TOKEN_SECRET'))}`;
   }
 
   private amountOf(booking: BookingMail, payload: Record<string, unknown>): string {
@@ -360,12 +392,14 @@ export class BookingMailService {
         buyerName: true,
         buyerEmail: true,
         expiresAt: true,
+        tokenCiphertext: true,
         user: { select: { email: true, firstName: true } },
         event: {
           select: {
             title: true,
             slug: true,
             startsAt: true,
+            duration: true,
             venue: { select: { name: true, city: true } },
           },
         },
@@ -394,19 +428,45 @@ export class BookingMailService {
     });
   }
 
-  async sendPayLink(input: { bookingId: string; to: string; name: string; url: string; payBy: Date }): Promise<void> {
+  async sendWaitlistJoined(input: { to: string; name: string; text: string; tickets: string; event: Pick<BookingMail['event'], 'title' | 'startsAt' | 'venue'> }): Promise<void> {
+    await this.send({
+      to: input.to,
+      subject: `You're on the waitlist for ${input.event.title}`,
+      face: { title: "You're on the waitlist", preview: "We'll email you if a spot opens up.", event: placeOf(input.event) },
+      body: html`
+        ${para(`Hi ${input.name}, ${input.text || "you're on the waitlist. If a spot opens up, we'll email you a link to claim it."}`)}
+        ${facts([['Tickets', input.tickets]])}
+      `,
+    });
+  }
+
+  /** `message` comes first, as on an offer from the waitlist. */
+  async sendPayLink(input: { bookingId: string; to: string; name: string; url: string; payBy: Date; message?: string }): Promise<void> {
     const booking = await this.loadBooking(input.bookingId);
     if (!booking) {
       throw new Error('Payment link mail is missing its booking');
     }
     const amount = formatMoney(booking.totalMinor, booking.currency);
     const by = formatWhen(input.payBy);
+    if (booking.totalMinor === 0) {
+      await this.send({
+        to: input.to,
+        subject: `A spot opened up for ${booking.event.title}`,
+        face: { title: 'A spot is held for you', preview: `Book it by ${by} to keep it.`, event: eventOf(booking) },
+        body: html`
+          ${para(`Hi ${input.name}, ${input.message ?? 'your free tickets are held for you.'} Book it by ${by} to keep it. After that it goes to someone else.`)}
+          ${facts([['To pay', 'Nothing, it is free'], ...bookingFacts(booking)])}
+          ${button('Book it now', input.url)}
+        `,
+      });
+      return;
+    }
     await this.send({
       to: input.to,
-      subject: `Pay for ${booking.event.title}`,
+      subject: input.message ? `A spot opened up for ${booking.event.title}` : `Pay for ${booking.event.title}`,
       face: { title: 'Your tickets are held for you', preview: `Pay ${amount} by ${by} to keep them.`, event: eventOf(booking) },
       body: html`
-        ${para(`Hi ${input.name}, pay by ${by} to keep your tickets. After that they go back on sale.`)}
+        ${para(input.message ? `Hi ${input.name}, ${input.message} Pay by ${by} to keep it. After that it goes to someone else.` : `Hi ${input.name}, pay by ${by} to keep your tickets. After that they go back on sale.`)}
         ${facts([['To pay', amount], ...bookingFacts(booking)])}
         ${button(`Pay ${amount}`, input.url)}
       `,
@@ -425,8 +485,17 @@ export class BookingMailService {
 type Picture = { cid: string; filename: string; content: Buffer; contentType: string };
 
 function eventOf(booking: BookingMail): NonNullable<Face['event']> {
-  const { title, startsAt, venue } = booking.event;
-  return { title, startsAt: booking.slot?.startsAt ?? startsAt, place: `${venue.name}, ${venue.city}` };
+  return placeOf({ ...booking.event, startsAt: booking.slot?.startsAt ?? booking.event.startsAt });
+}
+
+function placeOf({ title, startsAt, venue, duration }: Pick<BookingMail['event'], 'title' | 'startsAt' | 'venue'> & { duration?: string | null }): NonNullable<Face['event']> {
+  return { title, startsAt, endsOn: lastDay(startsAt, duration), place: venue.name.includes(venue.city) ? venue.name : `${venue.name}, ${venue.city}` };
+}
+
+/** The last day of an event over several days in a row, which the dashboard writes as "3 days". */
+export function lastDay(startsAt: Date, duration?: string | null): Date | undefined {
+  const days = Number(/^(\d+) days$/.exec(duration ?? '')?.[1] ?? 0);
+  return days > 1 ? new Date(startsAt.getTime() + (days - 1) * 86_400_000) : undefined;
 }
 
 function bookingFacts(booking: BookingMail): [string, string][] {
@@ -439,6 +508,9 @@ function bookingFacts(booking: BookingMail): [string, string][] {
 function authCopy(type: string): { subject: string; text: string; code: string } {
   if (type === 'PASSWORD_RESET') {
     return { subject: 'Reset your Tavaro password', text: 'Use this code to choose a new password. If you did not ask for it, you can ignore this email.', code: 'Code' };
+  }
+  if (type === 'LOGIN_CODE') {
+    return { subject: 'Your Tavaro sign-in code', text: 'Enter this code to finish signing in. It works for 10 minutes. If you are not signing in, someone knows your password: change it now.', code: 'Code' };
   }
   if (type === 'ORGANIZER_INVITE') {
     return { subject: 'You were invited to an organizer team', text: 'You were invited to join an organizer team on Tavaro.', code: 'Invite reference' };

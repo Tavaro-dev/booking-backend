@@ -29,10 +29,14 @@ export interface PaymentGateway {
     bookingId: string;
   }): Promise<GatewayOrder>;
   fetchPayment(paymentId: string): Promise<GatewayPayment>;
-  /** The payment's refund that is under way or done, if there is one. */
-  findRefund(paymentId: string): Promise<GatewayRefund | undefined>;
+  /** The payment that was completed for an order, if there is one. Only looks. */
+  findCaptured(orderId: string): Promise<GatewayPayment | undefined>;
+  /** The payment's refund that is under way or done, if there is one. With `refundId`, only the one we sent under it. */
+  findRefund(paymentId: string, refundId?: string): Promise<GatewayRefund | undefined>;
+  /** `refundId` is ours. Razorpay sends it back in its messages. */
   refundPayment(input: {
     paymentId: string;
     amountMinor: number;
+    refundId: string;
   }): Promise<GatewayRefund>;
 }

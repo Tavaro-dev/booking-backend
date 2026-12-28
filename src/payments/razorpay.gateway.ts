@@ -29,6 +29,8 @@ type RazorpayRefundResponse = {
   payment_id: string;
   amount: number;
   status: string;
+  /** An empty list when there is nothing. */
+  notes?: { refundId?: unknown };
 };
 
 @Injectable()
@@ -61,6 +63,15 @@ export class RazorpayGateway implements PaymentGateway {
     const payment = await this.request<RazorpayPaymentResponse>(
       `/payments/${paymentId}`,
     );
+    return this.toPayment(payment);
+  }
+
+  async findCaptured(orderId: string): Promise<GatewayPayment | undefined> {
+    const payments = await this.request<{ items: RazorpayPaymentResponse[] }>(`/orders/${orderId}/payments`);
+    return payments.items.map((payment) => this.toPayment(payment)).find((payment) => payment.status === 'captured');
+  }
+
+  private toPayment(payment: RazorpayPaymentResponse): GatewayPayment {
     return {
       id: payment.id,
       orderId: payment.order_id,
@@ -70,11 +81,12 @@ export class RazorpayGateway implements PaymentGateway {
     };
   }
 
-  async findRefund(paymentId: string): Promise<GatewayRefund | undefined> {
+  async findRefund(paymentId: string, refundId?: string): Promise<GatewayRefund | undefined> {
     const refunds = await this.request<{ items: RazorpayRefundResponse[] }>(
       `/payments/${paymentId}/refunds`,
     );
     return refunds.items
+      .filter((refund) => !refundId || refund.notes?.refundId === refundId)
       .map((refund) => this.toRefund(refund))
       .find((refund) => refund.status !== 'failed');
   }
@@ -82,12 +94,13 @@ export class RazorpayGateway implements PaymentGateway {
   async refundPayment(input: {
     paymentId: string;
     amountMinor: number;
+    refundId: string;
   }): Promise<GatewayRefund> {
     const refund = await this.request<RazorpayRefundResponse>(
       `/payments/${input.paymentId}/refund`,
       {
         method: 'POST',
-        body: { amount: input.amountMinor },
+        body: { amount: input.amountMinor, notes: { refundId: input.refundId } },
       },
     );
     return this.toRefund(refund);

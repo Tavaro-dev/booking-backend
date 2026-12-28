@@ -8,16 +8,17 @@ function setup(booking: object, processed = 0) {
   const update = vi.fn(() => Promise.resolve());
   const prisma: Record<string, unknown> = {
     booking: {
-      findFirst: () => Promise.resolve(booking), update,
+      findFirst: () => Promise.resolve(booking), update, updateMany: () => Promise.resolve({ count: 0 }),
       updateManyAndReturn: ({ where }: { where: { totalMinor: unknown } }) => Promise.resolve(where.totalMinor === 0 ? [row('free', 0)] : [row('a'), row('b')]),
     },
     event: { update: () => Promise.resolve() },
+    eventSlot: { findFirst: () => Promise.resolve(null) },
     ticket: { updateMany: () => Promise.resolve() },
     refund: { count: () => Promise.resolve(processed) },
   };
   prisma.$transaction = (work: unknown) => (typeof work === 'function' ? (work as (tx: unknown) => unknown)(prisma) : Promise.all(work as Promise<unknown>[]));
   const store = Object.create(StoreService.prototype) as StoreService;
-  Object.assign(store, { logger: { error: () => undefined }, requireOrganizer: () => undefined, organizerIdFor: () => Promise.resolve('o1'), requireManagedEvent: () => Promise.resolve({ id: 'e1' }), audit: () => Promise.resolve(), notifications: { enqueueBooking }, prisma });
+  Object.assign(store, { logger: { error: () => undefined }, requireOrganizer: () => undefined, requirePower: () => Promise.resolve(), organizerIdFor: () => Promise.resolve('o1'), requireManagedEvent: () => Promise.resolve({ id: 'e1' }), audit: () => Promise.resolve(), notifications: { enqueueBooking }, prisma });
   const sent = () => enqueueBooking.mock.calls.map(([b, x]) => [b.id, x.type, x.payload]);
   return { store, enqueueBooking, update, sent };
 }
@@ -65,7 +66,7 @@ describe('the day-before reminder', () => {
     const enqueueBooking = vi.fn<(booking: { id: string }, input: object) => Promise<void>>(() => Promise.resolve());
     const findMany = vi.fn<(query: { where: object }) => Promise<object[]>>(() => Promise.resolve(bookings));
     const prisma = { booking: { findMany }, notification: { findMany: () => Promise.resolve(done.map((id) => ({ dedupeKey: `event-reminder:${id}` }))) } };
-    await new EventReminderWorker(prisma as never, { enqueueBooking } as never, {} as never).enqueueDueReminders();
+    await new EventReminderWorker(prisma as never, { enqueueBooking } as never, {} as never, {} as never).enqueueDueReminders();
     return { ids: enqueueBooking.mock.calls.map(([b]) => b.id), where: findMany.mock.calls[0][0].where };
   };
 

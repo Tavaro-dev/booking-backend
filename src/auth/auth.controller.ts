@@ -32,7 +32,7 @@ import { Public } from './decorators/public.decorator.js';
 import { ChangePasswordDto } from './dto/change-password.dto.js';
 import { DeactivateAccountDto } from './dto/deactivate-account.dto.js';
 import { EmailDto } from './dto/email.dto.js';
-import { LoginDto } from './dto/login.dto.js';
+import { LoginCodeDto, LoginDto } from './dto/login.dto.js';
 import { RefreshDto } from './dto/refresh.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
 import { ResetPasswordDto } from './dto/reset-password.dto.js';
@@ -105,6 +105,28 @@ export class AuthController {
     @Res({ passthrough: true }) response: Response,
   ) {
     const result = await this.auth.login(dto, this.metadata(request));
+    if ('refreshToken' in result) {
+      this.setRefreshCookie(response, result.refreshToken);
+    }
+    return result;
+  }
+
+  @Public()
+  @HttpCode(200)
+  @Throttle({
+    default: {
+      limit: () => authThrottleLimit(),
+      ttl: () => authThrottleTtlMs(),
+    },
+  })
+  @Post('login/code')
+  @ApiOperation({ summary: 'Finish signing in with the emailed code' })
+  async loginCode(
+    @Body() dto: LoginCodeDto,
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const result = await this.auth.loginCode(dto, this.metadata(request));
     this.setRefreshCookie(response, result.refreshToken);
     return result;
   }

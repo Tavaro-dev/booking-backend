@@ -97,6 +97,7 @@ describe('holding tickets for a phone booking', () => {
       customerSite: () => 'https://site.test',
       audit: () => Promise.resolve(),
       mail: { sendPayLink },
+      config: { get: () => undefined, getOrThrow: () => 'test-ticket-token-secret-value-32ch' },
       payments: { createGuestOrder, confirmStaffPaid },
       prisma: { $transaction: (run: (t: unknown) => unknown) => run(tx), booking: { updateMany } },
     });
@@ -187,13 +188,15 @@ describe('paying online as well, after the team was paid', () => {
       prisma: {
         booking: { findUnique: () => Promise.resolve({ id: 'b1' }) },
         payment: {
-          count: () => Promise.resolve(offline ? 1 : 0),
+          findMany: () => Promise.resolve(offline ? [{ provider: 'OFFLINE', paidAt: new Date() }] : []),
+          findUnique: () => Promise.resolve({ paidAt: new Date(0) }),
           findUniqueOrThrow: () => Promise.resolve({ id: 'p1', bookingId: 'b1', providerPaymentId: 'pay_1', amountMinor: 100, currency: 'INR', status: 'CAPTURED', refunds: [refund], booking: { id: 'b1', status: 'CONFIRMED' } }),
           update: () => Promise.resolve(),
         },
         refund: { findFirst: () => Promise.resolve(null), create: () => Promise.resolve(refund), update: () => Promise.resolve(), findUniqueOrThrow: () => Promise.resolve(refund) },
         reconciliationRecord: { findFirst: () => Promise.resolve(null), create: () => Promise.resolve() },
         auditLog: { create: () => Promise.resolve() },
+        $transaction: (run: (tx: object) => Promise<unknown>) => run({ $queryRaw: () => Promise.resolve(), reconciliationRecord: { count: () => Promise.resolve(0), create: () => Promise.resolve() } }),
       },
     });
     const run = (service as unknown as { reconcileCapturedBooking: (b: string, p: string) => Promise<void> }).reconcileCapturedBooking('b1', 'p1');
@@ -203,7 +206,7 @@ describe('paying online as well, after the team was paid', () => {
   it('sends the online money back and keeps the tickets', async () => {
     const { run, refundPayment, refundConfirmed } = twice(true);
     await run;
-    expect(refundPayment).toHaveBeenCalledExactlyOnceWith({ paymentId: 'pay_1', amountMinor: 100 });
+    expect(refundPayment).toHaveBeenCalledExactlyOnceWith({ paymentId: 'pay_1', amountMinor: 100, refundId: 'r1' });
     expect(refundConfirmed).not.toHaveBeenCalled();
   });
 

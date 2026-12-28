@@ -2,14 +2,16 @@
 
 FROM node:24-alpine AS deps
 WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci
+# npm ci ends with `prisma generate`, which reads the schema. It never connects, but the config wants an address.
+COPY package.json package-lock.json prisma.config.ts ./
+COPY prisma ./prisma
+RUN DATABASE_URL=postgresql://build npm ci
 
 FROM node:24-alpine AS build
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
-RUN npx prisma generate && npm run build && npm prune --omit=dev
+RUN DATABASE_URL=postgresql://build npx prisma generate && npm run build && npm prune --omit=dev --ignore-scripts
 
 FROM node:24-alpine AS runner
 WORKDIR /app

@@ -45,6 +45,7 @@ Handled events:
 - `payment.failed`
 - `refund.created`
 - `refund.processed`
+- `refund.failed`
 
 If a capture arrives after the hold expired or the booking was cancelled, the booking stays unpaid and the payment is refunded.
 

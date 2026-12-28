@@ -20,7 +20,7 @@ Rules:
 
 Eligibility:
 
-- Booking is `CONFIRMED` (or already `REFUNDED`, which returns the existing refund).
+- Booking is `CONFIRMED` or `REFUND_DUE` (or already `REFUNDED`, which returns the existing refund).
 - No ticket on the booking is `CHECKED_IN`.
 - Amount cannot exceed captured minus pending/processing/processed refunds.
 
@@ -37,7 +37,7 @@ For each booking:
 - Commission is `PLATFORM_COMMISSION_BPS` of net sales (`gross - refunds`), floored.
 - Organizer net is net sales minus commission.
 
-Settlement lines are unique per booking. Capture and refund amounts are stored as reconciliation records. `POST .../settlements/:settlementId/pay` marks a settlement paid.
+A booking is paid out once. Refunds sent after its payout are taken off the next settlement, as a line with `adjustment`, and their commission is given back. Capture and refund amounts are stored as reconciliation records. `POST .../settlements/:settlementId/pay` marks a settlement paid. Only admins can.
 
 ## Notifications
 

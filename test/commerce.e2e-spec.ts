@@ -452,7 +452,31 @@ describe('Coupons, refunds, settlements, and notifications (e2e)', () => {
         `/api/v1/organizers/${organizerId}/settlements/${created.body.data.id}/pay`,
       )
       .set('Authorization', `Bearer ${organizerToken}`)
+      .expect(403); // Tavaro pays, so the organizer can't say it did
+    await request(app.getHttpServer())
+      .post(
+        `/api/v1/organizers/${organizerId}/settlements/${created.body.data.id}/pay`,
+      )
+      .set('Authorization', `Bearer ${adminToken}`)
       .expect(201);
+
+    // Refunded after the payout: the next one is that much less, once.
+    await request(app.getHttpServer())
+      .post(`/api/v1/admin/bookings/${booking.body.data.id}/refunds`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ amountMinor: 50000 })
+      .expect(201);
+    const next = async () => {
+      const { body } = await request(app.getHttpServer())
+        .post(`/api/v1/organizers/${organizerId}/settlements`)
+        .set('Authorization', `Bearer ${organizerToken}`)
+        .send({ periodStart, periodEnd })
+        .expect(201);
+      createdSettlementIds.push(body.data.id as string);
+      return body.data.lines.filter((row: { bookingId: string }) => row.bookingId === booking.body.data.id);
+    };
+    expect(await next()).toMatchObject([{ adjustment: true, grossMinor: 0, refundMinor: 50000, commissionMinor: -5000, netMinor: -45000 }]);
+    expect(await next()).toEqual([]);
   });
 
   it('sends confirmation once and lets admins inspect and retry a failed job', async () => {

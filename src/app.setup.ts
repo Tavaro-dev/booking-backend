@@ -9,6 +9,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { guestMiddleware } from './common/http/guest.middleware.js';
+import { NoNulPipe } from './common/http/no-nul.pipe.js';
 import { requestIdMiddleware } from './common/http/request-id.middleware.js';
 
 export function configureApp(app: INestApplication): void {
@@ -34,6 +35,7 @@ export function configureApp(app: INestApplication): void {
   });
 
   app.useGlobalPipes(
+    new NoNulPipe(),
     new ValidationPipe({
       whitelist: true,
       forbidNonWhitelisted: true,

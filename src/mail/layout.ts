@@ -20,7 +20,7 @@ export type Face = {
   title: string;
   /** What the inbox shows after the subject. */
   preview: string;
-  event?: { title: string; startsAt: Date; place: string };
+  event?: { title: string; startsAt: Date; /** The last day, when it is on for several. */ endsOn?: Date; place: string };
   /** The tickets no longer work. */
   off?: boolean;
 };
@@ -96,12 +96,14 @@ function headline(title: string, event: string): SafeHtml {
 function date(event: NonNullable<Face['event']>): SafeHtml {
   const part = (options: Intl.DateTimeFormatOptions) =>
     new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', ...options }).format(event.startsAt);
+  const last = event.endsOn && new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'long', year: 'numeric' }).format(event.endsOn);
   return html`<table class="date" role="presentation" align="right" cellpadding="0" cellspacing="0" border="0">
   <tr>
     <td class="when" valign="middle" style="padding: 0 16px 0 0; color: #d4a362; font: 600 58px/1 ${DISPLAY};">${part({ day: 'numeric' })}</td>
     <td class="when" valign="middle" style="padding: 0; color: #f7f2e7; font: 400 15px/1.5 ${SANS};">
       <strong style="font: 600 18px/1.4 ${DISPLAY};">${part({ month: 'long', year: 'numeric' })}</strong><br>
       ${part({ weekday: 'long' })}, ${part({ hour: 'numeric', minute: '2-digit', hour12: true }).toLowerCase()}<br>
+      ${last ? html`until ${last}<br>` : html``}
       ${event.place}
     </td>
   </tr>

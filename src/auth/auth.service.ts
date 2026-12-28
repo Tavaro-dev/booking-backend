@@ -1,9 +1,14 @@
 import {
   BadRequestException,
   ForbiddenException,
+  Inject,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import type { Redis } from 'ioredis';
+import { randomInt } from 'node:crypto';
+import { REDIS } from '../infrastructure/redis/redis.constants.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import {
   EMAIL_VERIFICATION_TTL_MS,
@@ -11,12 +16,17 @@ import {
   GENERIC_RESET_MESSAGE,
   GENERIC_VERIFY_MESSAGE,
   INVALID_CREDENTIALS_MESSAGE,
+  LOCK_MS,
+  LOGIN_CODE_TRIES,
+  LOGIN_CODE_TTL_MS,
+  MAX_FAILS_ANYWHERE,
+  MAX_FAILS_HERE,
   PASSWORD_RESET_TTL_MS,
 } from './auth.constants.js';
 import { createOpaqueToken, hashToken } from './crypto/token-hash.js';
 import type { ChangePasswordDto } from './dto/change-password.dto.js';
 import type { DeactivateAccountDto } from './dto/deactivate-account.dto.js';
-import type { LoginDto } from './dto/login.dto.js';
+import type { LoginCodeDto, LoginDto } from './dto/login.dto.js';
 import type { RegisterDto } from './dto/register.dto.js';
 import type { ResetPasswordDto } from './dto/reset-password.dto.js';
 import { MailOutboxService } from './mail-outbox.service.js';
@@ -35,6 +45,9 @@ export type AuthTokens = {
   tokenType: 'Bearer';
 };
 
+type SignedIn = AuthTokens & { user: ReturnType<AuthService['toPublicUser']> };
+type CodeNeeded = { codeNeeded: true; challenge: string };
+
 @Injectable()
 export class AuthService {
   constructor(
@@ -43,6 +56,8 @@ export class AuthService {
     private readonly tokens: TokenService,
     private readonly sessions: SessionService,
     private readonly mail: MailOutboxService,
+    private readonly config: ConfigService,
+    @Inject(REDIS) private readonly redis: Redis,
   ) {}
 
   async register(dto: RegisterDto): Promise<{ message: string }> {
@@ -121,10 +136,7 @@ export class AuthService {
     return { message: GENERIC_VERIFY_MESSAGE };
   }
 
-  async login(
-    dto: LoginDto,
-    metadata: SessionMetadata,
-  ): Promise<AuthTokens & { user: ReturnType<AuthService['toPublicUser']> }> {
+  async login(dto: LoginDto, metadata: SessionMetadata): Promise<SignedIn | CodeNeeded> {
     const user = await this.prisma.user.findUnique({
       where: { email: dto.email },
       include: { roles: { include: { role: true } } },
@@ -136,20 +148,12 @@ export class AuthService {
 
     if (!user || !passwordOk || user.status === 'DEACTIVATED') {
       if (user && !passwordOk && user.status !== 'DEACTIVATED') {
-        const failed = user.failedLogins + 1;
-        await this.prisma.user.update({
-          where: { id: user.id },
-          data: {
-            failedLogins: failed >= 5 ? 0 : failed,
-            lockedUntil:
-              failed >= 5 ? new Date(Date.now() + 15 * 60_000) : user.lockedUntil,
-          },
-        });
+        await this.countFailure(user, metadata.ipAddress);
       }
       throw new UnauthorizedException(INVALID_CREDENTIALS_MESSAGE);
     }
 
-    if (user.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
+    if ((user.lockedUntil && user.lockedUntil.getTime() > Date.now()) || (await this.lockedHere(user, metadata.ipAddress))) {
       throw new UnauthorizedException(INVALID_CREDENTIALS_MESSAGE);
     }
 
@@ -157,6 +161,92 @@ export class AuthService {
       throw new ForbiddenException('Email verification required');
     }
 
+    const staff = user.roles.some((row) => row.role.name !== 'CUSTOMER');
+    if (staff && this.config.get<string>('STAFF_LOGIN_CODE') === 'true') {
+      return this.sendLoginCode(user);
+    }
+    return this.finishLogin(user, metadata);
+  }
+
+  /** The second step: the code from the email. Each code can be tried a few times only. */
+  async loginCode(dto: LoginCodeDto, metadata: SessionMetadata): Promise<SignedIn> {
+    const wrong = new UnauthorizedException("That code isn't right, or it has run out.");
+    const [tried] = await this.prisma.authToken.updateManyAndReturn({
+      where: { tokenHash: hashToken(dto.challenge), type: 'LOGIN_CODE', consumedAt: null, expiresAt: { gt: new Date() }, tries: { lt: LOGIN_CODE_TRIES } },
+      data: { tries: { increment: 1 } },
+    });
+    if (!tried || tried.codeHash !== hashToken(`${dto.challenge}:${dto.code}`)) {
+      throw wrong;
+    }
+    await this.consumeToken(dto.challenge, 'LOGIN_CODE');
+    const user = await this.prisma.user.findUniqueOrThrow({
+      where: { id: tried.userId },
+      include: { roles: { include: { role: true } } },
+    });
+    if (user.status !== 'ACTIVE') {
+      throw wrong;
+    }
+    return this.finishLogin(user, metadata);
+  }
+
+  private async sendLoginCode(user: { id: string; email: string }): Promise<CodeNeeded> {
+    const recent = await this.prisma.authToken.count({
+      where: { userId: user.id, type: 'LOGIN_CODE', createdAt: { gt: new Date(Date.now() - LOCK_MS) } },
+    });
+    if (recent >= 10) {
+      throw new UnauthorizedException('Too many codes were sent. Please wait 15 minutes.');
+    }
+    const challenge = createOpaqueToken();
+    const code = String(randomInt(1_000_000)).padStart(6, '0');
+    await this.prisma.authToken.create({
+      data: {
+        userId: user.id,
+        type: 'LOGIN_CODE',
+        tokenHash: hashToken(challenge),
+        codeHash: hashToken(`${challenge}:${code}`),
+        expiresAt: new Date(Date.now() + LOGIN_CODE_TTL_MS),
+      },
+    });
+    await this.mail.enqueue(user.id, { to: user.email, type: 'LOGIN_CODE', token: code });
+    return { codeNeeded: true, challenge };
+  }
+
+  /** Wrong tries from one address are kept apart, so nobody can lock someone else out. A new password starts afresh. */
+  private failKey(user: { id: string; passwordHash: string }, ip = '') {
+    return `auth:fails:${user.id}:${hashToken(user.passwordHash).slice(0, 12)}:${ip}`;
+  }
+
+  private async lockedHere(user: { id: string; passwordHash: string }, ip?: string): Promise<boolean> {
+    const fails = await this.redis.get(this.failKey(user, ip)).catch(() => null); // without Redis the account-wide limit is left
+    return Number(fails ?? 0) >= MAX_FAILS_HERE;
+  }
+
+  private async countFailure(user: { id: string; passwordHash: string }, ip?: string): Promise<void> {
+    const key = this.failKey(user, ip);
+    try {
+      if ((await this.redis.incr(key)) === 1) {
+        await this.redis.pexpire(key, LOCK_MS);
+      }
+    } catch {
+      // counted for the account below
+    }
+    const { failedLogins } = await this.prisma.user.update({
+      where: { id: user.id },
+      data: { failedLogins: { increment: 1 } },
+      select: { failedLogins: true },
+    });
+    if (failedLogins >= MAX_FAILS_ANYWHERE) {
+      await this.prisma.user.update({
+        where: { id: user.id },
+        data: { failedLogins: 0, lockedUntil: new Date(Date.now() + LOCK_MS) },
+      });
+    }
+  }
+
+  private async finishLogin(
+    user: Pick<AuthUser, 'id' | 'email' | 'firstName' | 'lastName' | 'status' | 'emailVerifiedAt'> & { roles: { role: { name: AuthUser['roles'][number] } }[] },
+    metadata: SessionMetadata,
+  ): Promise<SignedIn> {
     const session = await this.sessions.create(user.id, metadata);
     await this.prisma.user.update({
       where: { id: user.id },
@@ -231,7 +321,7 @@ export class AuthService {
     await this.prisma.$transaction([
       this.prisma.user.update({
         where: { id: record.userId },
-        data: { passwordHash },
+        data: { passwordHash, failedLogins: 0, lockedUntil: null },
       }),
       this.prisma.authSession.updateMany({
         where: { userId: record.userId, revokedAt: null },
@@ -262,6 +352,9 @@ export class AuthService {
     );
     if (!matches) {
       throw new UnauthorizedException('Current password is incorrect');
+    }
+    if (dto.newPassword === dto.currentPassword) {
+      throw new BadRequestException('Choose a password different from your current one.');
     }
 
     await this.prisma.user.update({
@@ -349,7 +442,7 @@ export class AuthService {
 
   private async consumeToken(
     token: string,
-    type: 'EMAIL_VERIFICATION' | 'PASSWORD_RESET',
+    type: 'EMAIL_VERIFICATION' | 'PASSWORD_RESET' | 'LOGIN_CODE',
   ) {
     const record = await this.prisma.authToken.findUnique({
       where: { tokenHash: hashToken(token) },

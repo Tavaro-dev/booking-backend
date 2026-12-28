@@ -35,6 +35,20 @@ describe('Role-based access (e2e)', () => {
   let otherOrganizerId: string;
   let otherOrganizerUserId: string | undefined;
 
+  it.each(['CUSTOMER', 'GATE_STAFF', 'ORGANIZER_STAFF', 'ORGANIZER'] as const)('does not let %s make an organizer, which would give them its rights', async (role) => {
+    const [name, token] = ['Authorization', `Bearer ${tokens.get(accounts[role])}`];
+    const before = await prisma.organizer.count();
+    await request(app.getHttpServer()).post('/api/v1/organizers').set(name, token).send({ name: 'My own' }).expect(403);
+    expect(await prisma.organizer.count()).toBe(before);
+    if (role === 'GATE_STAFF') await request(app.getHttpServer()).get('/api/v1/store/manage/events').set(name, token).expect(403);
+  });
+
+  it('lets an admin make an organizer', async () => {
+    const made = await request(app.getHttpServer()).post('/api/v1/organizers').set('Authorization', `Bearer ${tokens.get(accounts.SUPER_ADMIN)}`).send({ name: `By admin ${Date.now()}` }).expect(201);
+    const { ownerUserId } = await prisma.organizer.delete({ where: { id: made.body.data.id as string } });
+    await prisma.userRole.deleteMany({ where: { userId: ownerUserId, role: { name: 'ORGANIZER' } } });
+  });
+
   beforeAll(async () => {
     const moduleFixture: TestingModule = await Test.createTestingModule({
       imports: [AppModule],

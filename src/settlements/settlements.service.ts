@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -9,8 +10,10 @@ import type { AuthUser } from '../auth/types/auth-user.js';
 import { pageParams, pageResult } from '../common/pagination.js';
 import type { PaginationQueryDto } from '../common/dto/pagination-query.dto.js';
 import { OrganizerAccessService } from '../organizers/organizer-access.service.js';
+import type { Prisma } from '../generated/prisma/client.js';
+import { AUTOMATIC_REFUND } from '../payments/payments.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
-import { settlementTotals } from './settlement-math.js';
+import { lateRefund, settlementTotals } from './settlement-math.js';
 import type { CreateSettlementDto } from './dto/create-settlement.dto.js';
 
 @Injectable()
@@ -33,7 +36,14 @@ export class SettlementsService {
       throw new BadRequestException('periodEnd must be after periodStart');
     }
 
-    const bookings = await this.prisma.booking.findMany({
+    const settlement = await this.prisma.$transaction((tx) => this.settle(tx, organizerId, periodStart, periodEnd), { timeout: 30_000 });
+    return this.toSettlement(settlement);
+  }
+
+  private async settle(tx: Prisma.TransactionClient, organizerId: string, periodStart: Date, periodEnd: Date) {
+    // One payout at a time, so two never take the same refund back.
+    await tx.$queryRaw`SELECT id FROM organizers WHERE id = ${organizerId}::uuid FOR UPDATE`;
+    const bookings = await tx.booking.findMany({
       where: {
         status: { in: ['CONFIRMED', 'REFUNDED'] },
         confirmedAt: { gte: periodStart, lte: periodEnd },
@@ -50,7 +60,8 @@ export class SettlementsService {
     const lines = bookings.map((booking) => {
       const payment = booking.payments.find((row) =>
         row.provider === 'RAZORPAY' &&
-        ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'].includes(row.status),
+        ['CAPTURED', 'PARTIALLY_REFUNDED', 'REFUNDED'].includes(row.status) &&
+        !row.refunds.some((refund) => refund.reason === AUTOMATIC_REFUND),
       );
       const grossMinor = payment?.amountMinor ?? booking.totalMinor;
       const refundMinor = (payment?.refunds ?? [])
@@ -68,7 +79,8 @@ export class SettlementsService {
       };
     });
 
-    const totals = lines.reduce(
+    const all = [...lines.map((line) => ({ ...line, adjustment: false })), ...(await this.refundedSince(tx, organizerId))];
+    const totals = all.reduce(
       (sum, line) => ({
         grossMinor: sum.grossMinor + line.grossMinor,
         refundMinor: sum.refundMinor + line.refundMinor,
@@ -78,7 +90,7 @@ export class SettlementsService {
       { grossMinor: 0, refundMinor: 0, commissionMinor: 0, netMinor: 0 },
     );
 
-    const settlement = await this.prisma.settlement.create({
+    return tx.settlement.create({
       data: {
         organizerId,
         status: 'PENDING',
@@ -89,8 +101,9 @@ export class SettlementsService {
         periodStart,
         periodEnd,
         lines: {
-          create: lines.map((line) => ({
+          create: all.map((line) => ({
             bookingId: line.bookingId,
+            adjustment: line.adjustment,
             grossMinor: line.grossMinor,
             refundMinor: line.refundMinor,
             commissionMinor: line.commissionMinor,
@@ -118,8 +131,25 @@ export class SettlementsService {
       },
       include: { lines: true, reconciliations: true },
     });
+  }
 
-    return this.toSettlement(settlement);
+  /** Money sent back to guests after their booking was paid out. The organizer already has it, so this payout is that much less. */
+  private async refundedSince(tx: Prisma.TransactionClient, organizerId: string) {
+    const rows = await tx.$queryRaw<{ bookingId: string; paidOut: number; commission: number; late: number }[]>`
+      SELECT l.booking_id AS "bookingId", (l.gross - l.refund)::int AS "paidOut", l.commission::int AS commission,
+        (least(r.refunded, l.gross) - l.refund)::int AS late
+      FROM (
+        SELECT line.booking_id, sum(line.gross_minor) AS gross, sum(line.refund_minor) AS refund, sum(line.commission_minor) AS commission
+        FROM settlement_lines line JOIN settlements s ON s.id = line.settlement_id
+        WHERE s.organizer_id = ${organizerId}::uuid GROUP BY line.booking_id
+      ) l JOIN (
+        -- An automatic refund returns a payment that was one too many, which was never paid out.
+        SELECT f.booking_id, sum(f.amount_minor) AS refunded FROM refunds f JOIN payments p ON p.id = f.payment_id
+        WHERE f.status = 'PROCESSED' AND p.provider = 'RAZORPAY' AND coalesce(f.reason, '') <> ${AUTOMATIC_REFUND}
+        GROUP BY f.booking_id
+      ) r ON r.booking_id = l.booking_id
+      WHERE least(r.refunded, l.gross) > l.refund`;
+    return rows.map((row) => ({ bookingId: row.bookingId, adjustment: true, ...lateRefund(row) }));
   }
 
   async list(
@@ -158,8 +188,9 @@ export class SettlementsService {
   }
 
   async markPaid(user: AuthUser, organizerId: string, settlementId: string) {
+    // Tavaro pays, so only Tavaro says it did.
     if (!this.access.isPlatformAdmin(user)) {
-      await this.access.requirePermission(user, organizerId, 'organizer.manage');
+      throw new ForbiddenException('Only a Tavaro admin can mark a payout as paid');
     }
     const settlement = await this.prisma.settlement.findFirst({
       where: { id: settlementId, organizerId },
@@ -204,6 +235,7 @@ export class SettlementsService {
       refundMinor: number;
       commissionMinor: number;
       netMinor: number;
+      adjustment: boolean;
     }[];
     reconciliations?: {
       id: string;
