@@ -5,7 +5,8 @@ const row = (id: string, totalMinor = 500, more = {}) => ({ id, userId: null, bu
 
 function setup(booking: object, processed = 0) {
   const enqueueBooking = vi.fn<(booking: { id: string }, input: { type: string; payload: object }) => Promise<void>>(() => Promise.resolve());
-  const update = vi.fn(() => Promise.resolve());
+  const update = vi.fn<(query: object) => Promise<void>>(() => Promise.resolve());
+  const paid = vi.fn<(query: object) => Promise<void>>(() => Promise.resolve());
   const prisma: Record<string, unknown> = {
     booking: {
       findFirst: () => Promise.resolve(booking), update,
@@ -13,13 +14,14 @@ function setup(booking: object, processed = 0) {
     },
     event: { update: () => Promise.resolve() },
     ticket: { updateMany: () => Promise.resolve() },
+    payment: { updateMany: paid },
     refund: { count: () => Promise.resolve(processed) },
   };
   prisma.$transaction = (work: unknown) => (typeof work === 'function' ? (work as (tx: unknown) => unknown)(prisma) : Promise.all(work as Promise<unknown>[]));
   const store = Object.create(StoreService.prototype) as StoreService;
   Object.assign(store, { logger: { error: () => undefined }, requireOrganizer: () => undefined, organizerIdFor: () => Promise.resolve('o1'), requireManagedEvent: () => Promise.resolve({ id: 'e1' }), audit: () => Promise.resolve(), notifications: { enqueueBooking }, prisma });
   const sent = () => enqueueBooking.mock.calls.map(([b, x]) => [b.id, x.type, x.payload]);
-  return { store, enqueueBooking, update, sent };
+  return { store, enqueueBooking, update, paid, sent };
 }
 const me = {} as never;
 
@@ -28,6 +30,28 @@ describe('emails when staff cancel or refund', () => {
     const { store, sent } = setup(row('a'));
     await store.cancelPaidBooking(me, 'a');
     expect(sent()).toEqual([['a', 'booking.cancelled', { wholeEvent: false }]]);
+  });
+
+  it('closes a booking added by mistake without a refund', async () => {
+    const { store, update, paid, sent } = setup(row('a', 500, { payments: [{ provider: 'OFFLINE' }] }));
+    await store.cancelPaidBooking(me, 'a', { mistake: true });
+    expect(update.mock.calls[0][0]).toMatchObject({ data: { status: 'CANCELLED' } });
+    expect(paid.mock.calls[0][0]).toMatchObject({ where: { provider: 'OFFLINE' }, data: { status: 'FAILED' } });
+    expect(sent()).toEqual([['a', 'booking.cancelled', { wholeEvent: false, mistake: true }]]);
+  });
+
+  it('still owes the money back when it came in', async () => {
+    const { store, update, paid } = setup(row('a', 500, { payments: [{ provider: 'OFFLINE' }] }));
+    await store.cancelPaidBooking(me, 'a');
+    expect(update.mock.calls[0][0]).toMatchObject({ data: { status: 'REFUND_DUE' } });
+    expect(paid).not.toHaveBeenCalled();
+  });
+
+  it('never calls a booking paid online a mistake', async () => {
+    const { store, update, sent } = setup(row('a'));
+    await expect(store.cancelPaidBooking(me, 'a', { mistake: true })).rejects.toThrow('paid online');
+    expect(update).not.toHaveBeenCalled();
+    expect(sent()).toEqual([]);
   });
 
   it('tells everyone when the event is cancelled, free bookings too', async () => {

@@ -138,6 +138,9 @@ describe('BookingMailService', () => {
     const free = await notice('booking.cancelled', 'CANCELLED', { wholeEvent: true }, 0);
     expect(free?.subject).toBe('Night Market is cancelled');
     expect(free?.html).not.toContain('₹');
+    const twice = await notice('booking.cancelled', 'CANCELLED', { wholeEvent: false, mistake: true });
+    expect(twice?.html).toContain('it still works');
+    expect(twice?.html).not.toMatch(/We will return|when your refund is sent/);
   });
 
   it('says a refund was sent, and only talks about banks for online payments', async () => {

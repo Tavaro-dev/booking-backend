@@ -45,6 +45,7 @@ import {
   GuestPayVerifyDto,
 } from './dto/guest-order.dto.js';
 import {
+  ManageCancelDto,
   ManageCapacityDto,
   ManageEventDto,
   ManageFormDto,
@@ -420,8 +421,9 @@ export class StoreController {
     @CurrentUser() user: AuthUser,
     @Param('id') id: string,
     @Query('q') search?: string,
+    @Query('cancelled') cancelled?: string,
   ) {
-    return this.store.listBookings(user, id, search ?? '');
+    return this.store.listBookings(user, id, search ?? '', cancelled === '1');
   }
 
   @ApiBearerAuth()
@@ -448,8 +450,9 @@ export class StoreController {
   cancelBooking(
     @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto?: ManageCancelDto,
   ) {
-    return this.store.cancelPaidBooking(user, id);
+    return this.store.cancelPaidBooking(user, id, dto);
   }
 
   @ApiBearerAuth()

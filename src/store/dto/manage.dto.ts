@@ -199,6 +199,19 @@ export class ManageFormDto {
   formNote: string;
 }
 
+export class ManageCancelDto {
+  @ApiPropertyOptional({ description: 'Added by mistake: no money came in, so none is due back.' })
+  @IsOptional()
+  @IsBoolean()
+  mistake?: boolean;
+
+  @ApiPropertyOptional({ description: 'Why, for the team. The guest never sees it.' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  reason?: string;
+}
+
 export class StaffCreateDto {
   @ApiProperty()
   @IsString()

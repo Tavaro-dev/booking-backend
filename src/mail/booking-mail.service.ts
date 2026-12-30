@@ -108,7 +108,7 @@ export class BookingMailService {
       throw new Error(`${notification.type} mail is missing its booking`);
     }
     if (notification.type === 'booking.cancelled') {
-      await this.sendCancelled(notification.id, to, name, booking, payload.wholeEvent === true);
+      await this.sendCancelled(notification.id, to, name, booking, payload.wholeEvent === true, payload.mistake === true);
     } else if (notification.type === 'refund.updated') {
       await this.sendRefund(notification.id, to, name, booking, payload);
     } else if (notification.type === 'event.reminder') {
@@ -274,10 +274,10 @@ export class BookingMailService {
     });
   }
 
-  private async sendCancelled(key: string, to: string, name: string, booking: BookingMail, wholeEvent: boolean): Promise<void> {
+  private async sendCancelled(key: string, to: string, name: string, booking: BookingMail, wholeEvent: boolean, mistake: boolean): Promise<void> {
     const { title } = booking.event;
     const amount = formatMoney(booking.totalMinor, booking.currency);
-    const paid = booking.totalMinor > 0;
+    const paid = booking.totalMinor > 0 && !mistake;
     await this.send({
       key,
       to,
@@ -292,6 +292,7 @@ export class BookingMailService {
         ${para(`Hi ${name}, ${wholeEvent ? `we're sorry, ${title} will not take place.` : `your booking for ${title} has been cancelled.`} Your tickets no longer work, so please don't bring them to the gate.`)}
         ${facts([...(paid ? [['We will return', amount] as [string, string]] : []), ...bookingFacts(booking)])}
         ${paid ? para('We will email you again when your refund is sent.') : html``}
+        ${mistake ? para('It was added by mistake, so there is nothing to pay or refund. If you have another booking with us, it still works.') : html``}
       `,
     });
   }

@@ -29,6 +29,7 @@ import {
 } from './codes.js';
 import type { GuestOrderDto } from './dto/guest-order.dto.js';
 import type {
+  ManageCancelDto,
   ManageEventDto,
   ManageFormDto,
   ManageSlotDto,
@@ -1241,11 +1242,12 @@ export class StoreService {
     await this.prisma.ticketType.delete({ where: { id: ticketTypeId } });
   }
 
-  async listBookings(user: AuthUser, slug: string, search = '') {
+  /** `cancelled` adds the bookings the team cancelled with nothing to refund. They count for nothing, so only their own list asks. */
+  async listBookings(user: AuthUser, slug: string, search = '', cancelled = false) {
     this.requireOrganizer(user);
     const event = await this.requireManagedEvent(user, slug);
     const q = search.trim().toLowerCase();
-    const rows = await this.bookingRows({ eventId: event.id });
+    const rows = await this.bookingRows({ eventId: event.id }, cancelled);
     return rows.filter((row) =>
       [row.code, row.name, row.email, row.phone].join(' ').toLowerCase().includes(q),
     );
@@ -1293,9 +1295,10 @@ export class StoreService {
     return { organizerId, customer: booking.buyerEmail?.toLowerCase() || booking.buyerPhone || booking.id };
   }
 
-  private async bookingRows(where: Prisma.BookingWhereInput) {
+  private async bookingRows(where: Prisma.BookingWhereInput, cancelled = false) {
+    const sold = { status: { in: ['CONFIRMED', 'REFUND_DUE', 'REFUNDED'] } } satisfies Prisma.BookingWhereInput;
     const rows = await this.prisma.booking.findMany({
-      where: { ...where, status: { in: ['CONFIRMED', 'REFUND_DUE', 'REFUNDED'] } },
+      where: cancelled ? { ...where, OR: [sold, { status: 'CANCELLED', confirmedAt: { not: null } }] } : { ...where, ...sold }, // others never paid
       include: {
         event: { select: { slug: true, title: true, startsAt: true } },
         items: true,
@@ -1313,6 +1316,23 @@ export class StoreService {
       WHERE type = 'tickets.delivered' AND payload->>'bookingId' = ANY(${rows.map((row) => row.id)})
       ORDER BY payload->>'bookingId', created_at DESC
     `;
+    const stops = await this.prisma.auditLog.findMany({
+      where: {
+        resourceType: 'store',
+        resourceId: { in: rows.filter((row) => row.status !== 'CONFIRMED').map((row) => row.id) },
+        action: { in: ['booking.cancel', 'booking.mistake'] },
+      },
+      include: { actor: { select: { firstName: true, lastName: true } } },
+    });
+    const stopped = new Map(
+      stops.map((row) => [
+        row.resourceId,
+        {
+          by: row.actor ? `${row.actor.firstName} ${row.actor.lastName}`.trim() : '',
+          why: (row.metadata as { reason?: string } | null)?.reason ?? '',
+        },
+      ]),
+    );
     const unsent = new Set(mails.filter((mail) => mail.unsent).map((mail) => mail.id));
     return rows.map((row) => ({
       event: row.event.title,
@@ -1324,7 +1344,10 @@ export class StoreService {
           ? 'paid'
           : row.status === 'REFUND_DUE'
             ? 'refund_due'
-            : 'refunded',
+            : row.status === 'CANCELLED'
+              ? 'cancelled'
+              : 'refunded',
+      stopped: stopped.get(row.id),
       name: row.buyerName ?? '',
       email: row.buyerEmail ?? '',
       phone: row.buyerPhone ?? '',
@@ -1412,19 +1435,24 @@ export class StoreService {
     }
   }
 
-  async cancelPaidBooking(user: AuthUser, bookingId: string) {
+  /** `mistake`: staff added it, but no money came in. It closes without a refund to send. */
+  async cancelPaidBooking(user: AuthUser, bookingId: string, { mistake = false, reason = '' }: ManageCancelDto = {}) {
     this.requireOrganizer(user);
     const booking = await this.prisma.booking.findFirst({
       where: { id: bookingId, event: { organizerId: await this.organizerIdFor(user) } },
+      include: { payments: { where: { status: { in: ['CAPTURED', 'PARTIALLY_REFUNDED'] } }, select: { provider: true } } },
     });
     if (!booking || booking.status !== 'CONFIRMED') {
       throw new NotFoundException('That no longer exists, or has changed. Please refresh the page.');
+    }
+    if (mistake && booking.payments.some((payment) => payment.provider !== 'OFFLINE')) {
+      throw new BadRequestException('This guest paid online, so their money has to go back to them.');
     }
     await this.prisma.$transaction([
       this.prisma.booking.update({
         where: { id: bookingId },
         data:
-          booking.totalMinor === 0
+          booking.totalMinor === 0 || mistake
             ? { status: 'CANCELLED', cancelledAt: new Date() }
             : { status: 'REFUND_DUE' },
       }),
@@ -1432,9 +1460,18 @@ export class StoreService {
         where: { bookingId, status: { in: ['VALID', 'CHECKED_IN'] } },
         data: { status: 'CANCELLED' },
       }),
+      // Money that never came in must not count as received.
+      ...(mistake
+        ? [
+            this.prisma.payment.updateMany({
+              where: { bookingId, provider: 'OFFLINE', status: 'CAPTURED' },
+              data: { status: 'FAILED', failureMessage: 'Added by mistake' },
+            }),
+          ]
+        : []),
     ]);
-    await this.tell(booking, 'booking.cancelled', { wholeEvent: false });
-    await this.audit(user.id, 'booking.cancel', bookingId);
+    await this.tell(booking, 'booking.cancelled', { wholeEvent: false, ...(mistake && { mistake }) });
+    await this.audit(user.id, mistake ? 'booking.mistake' : 'booking.cancel', bookingId, reason.trim());
   }
 
   /** Emails the tickets of one booking again, for a guest who can't find them. */
@@ -3375,13 +3412,14 @@ export class StoreService {
     return image.id;
   }
 
-  private async audit(actorUserId: string, action: string, resourceId: string) {
+  private async audit(actorUserId: string, action: string, resourceId: string, reason = '') {
     await this.prisma.auditLog.create({
       data: {
         actorUserId,
         action,
         resourceType: 'store',
         resourceId,
+        ...(reason && { metadata: { reason } }),
       },
     });
   }

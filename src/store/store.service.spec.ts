@@ -120,10 +120,29 @@ describe('listBookings', () => {
     Object.assign(store, {
       requireOrganizer: () => undefined,
       requireManagedEvent: () => Promise.resolve({ id: 'e1' }),
-      prisma: { booking: { findMany: () => Promise.resolve([row]) }, $queryRaw: () => Promise.resolve([{ id: 'b1', unsent: true }]) },
+      prisma: { booking: { findMany: () => Promise.resolve([row]) }, $queryRaw: () => Promise.resolve([{ id: 'b1', unsent: true }]), auditLog: { findMany: () => Promise.resolve([]) } },
     });
     const [booking] = await store.listBookings({} as never, 'joy');
     expect(booking).toMatchObject({ address: '12 Lake Road', city: 'Hyderabad', state: 'Telangana', postal: '', answers: row.answers, ticketsUnsent: true });
+  });
+
+  it('shows cancelled bookings only when asked, with who cancelled and why', async () => {
+    const asked: string[] = [];
+    const row = { id: 'b1', status: 'CANCELLED', items: [], tickets: [], payments: [], extras: [], answers: [], event: { slug: 'joy', title: 'Joy', startsAt: new Date(0) } };
+    const store = Object.create(StoreService.prototype) as StoreService;
+    Object.assign(store, {
+      requireOrganizer: () => undefined,
+      requireManagedEvent: () => Promise.resolve({ id: 'e1' }),
+      prisma: {
+        booking: { findMany: (query: { where: unknown }) => { asked.push(JSON.stringify(query.where)); return Promise.resolve([row]); } },
+        $queryRaw: () => Promise.resolve([]),
+        auditLog: { findMany: () => Promise.resolve([{ resourceId: 'b1', metadata: { reason: 'Double entry' }, actor: { firstName: 'Tavaro', lastName: 'Admin' } }]) },
+      },
+    });
+    const [booking] = await store.listBookings({} as never, 'joy', '', true);
+    expect(booking).toMatchObject({ status: 'cancelled', stopped: { by: 'Tavaro Admin', why: 'Double entry' } });
+    await store.listBookings({} as never, 'joy');
+    expect(asked.map((where) => where.includes('CANCELLED'))).toEqual([true, false]);
   });
 });
 
@@ -135,7 +154,7 @@ describe('listAllBookings', () => {
     Object.assign(store, {
       organizerIdFor: () => Promise.resolve('o1'),
       requireOrganizer: () => undefined,
-      prisma: { booking: { findMany: (query: { where: unknown }) => { asked.push(query.where); return Promise.resolve([row]); } }, $queryRaw: () => Promise.resolve([]) },
+      prisma: { booking: { findMany: (query: { where: unknown }) => { asked.push(query.where); return Promise.resolve([row]); } }, $queryRaw: () => Promise.resolve([]), auditLog: { findMany: () => Promise.resolve([]) } },
     });
     const [booking] = await store.listAllBookings({} as never);
     expect(asked).toEqual([{ event: { organizerId: 'o1' }, status: { in: ['CONFIRMED', 'REFUND_DUE', 'REFUNDED'] } }]);
